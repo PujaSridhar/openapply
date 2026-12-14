@@ -460,13 +460,17 @@ def cmd_selftest(args):
         jobs = pick_jobs(db, per_site=args.per_site, only=args.site)
     if not jobs:
         sys.exit("No jobs to test. Run `openapply run` first, or pass --url with an application link.")
-    print(f"Testing {len(jobs)} live form(s). It fills page 1 with made-up details and never submits, signs in "
-          "or uploads. Each tab closes when it's done. Don't press anything in its window.")
+    if args.sign_in:
+        print(f"Testing sign-in on {len(jobs)} site(s) with your saved login. It stops as soon as it's signed in "
+              "and fills nothing. Don't press anything in its window.")
+    else:
+        print(f"Testing {len(jobs)} live form(s). It fills page 1 with made-up details and never submits, signs in "
+              "or uploads. Each tab closes when it's done. Don't press anything in its window.")
     rows = []
     with AgentBrowser(cfg, log=lambda *a: None) as browser:
         for i, job in enumerate(jobs, 1):
             print(f"  {i}/{len(jobs)} {job.company}: {job.title[:50]}", flush=True)
-            rows.append(try_one(browser, cfg, db, job, use_model=args.model))
+            rows.append(try_one(browser, cfg, db, job, use_model=args.model, sign_in=args.sign_in))
     path = save_report(rows, cfg.data_dir)
     print()
     print(report(rows))
@@ -630,6 +634,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="only this application site (repeatable)")
     s.add_argument("--url", action="append", help="test this application link (repeatable)")
     s.add_argument("--model", action="store_true", help="also ask your model about open questions (uses quota)")
+    s.add_argument("--sign-in", action="store_true",
+                   help="sign in with your saved login where asked, then stop (fills nothing in your account)")
     s.set_defaults(fn=cmd_selftest)
     s = sub.add_parser("add-url", help="add one job from its link")
     s.add_argument("url")

@@ -115,3 +115,26 @@ def test_only_left_for_you_counts_as_ok():
     from openapply.selftest import verdict
     row = {"error": "", "sign_in": False, "form": True, "filled": 5, "left_required": [], "left_yours": ["x"]}
     assert verdict(row) == "OK"
+
+
+def test_sign_in_check_stops_right_after_signing_in(setup, monkeypatch):
+    cfg, db, _, _ = setup
+    monkeypatch.setattr(agent, "open_form", lambda pg, url, log=None: False)
+    fake = FakePage(workday())
+    monkeypatch.setattr(agent, "BrowserPage", lambda pg: fake)
+    seen = []
+
+    class FakeSignIn:
+        def __init__(self, cfg, log=print):
+            self.log = log
+
+        def __call__(self, bp):
+            seen.append(bp)
+            self.log("  signed in to acme.wd1.myworkdayjobs.com")
+            return "done", ""
+    monkeypatch.setattr(agent, "SignIn", FakeSignIn)
+    job = Job(source="workday", source_id="1", company="Acme", title="ML", url="https://acme.wd1.myworkdayjobs.com/x")
+    row = try_one(Browser(), cfg, db, job, sign_in=True)
+    assert seen == [fake]  # the real page, not the dry-run wrapper
+    assert verdict(row) == "SIGNED IN" and row["filled"] == 0
+    assert "signed in to acme" in report([row])

@@ -734,6 +734,19 @@ def _words(text: str) -> list[str]:
 
 
 OTHER_NAME = {new: old for old, new in ALIASES.items() if " " not in new and len(old) > 3}
+# Finds a box again by its label after the page redrew it, and gives it back its old tag.
+REFIND_JS = """([ref, label]) => {
+  const clean = t => (t || '').replace(/\\s+/g, ' ').trim().slice(0, 300);
+  for (const el of document.querySelectorAll('input:not([data-openapply]), textarea:not([data-openapply]), select:not([data-openapply])')) {
+    let t = '';
+    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = l.innerText; }
+    if (!t) t = el.getAttribute('aria-label') || '';
+    if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
+    const r = el.getBoundingClientRect();
+    if (clean(t) === label && r.width > 0 && r.height > 0) { el.setAttribute('data-openapply', ref); return true; }
+  }
+  return false;
+}"""
 # Types a value into a box the React way (the native setter, then input and change events).
 SET_VALUE_JS = """(e, v) => {
   if (!(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) || e.disabled || e.readOnly) return false;
@@ -783,6 +796,7 @@ class BrowserPage:
         self.frames: dict = {}
         self.popups: list = []
         self.css: dict = {}
+        self.labels: dict = {}
         self.errors: list[str] = []
         self._timeouts(page)
         try:
@@ -827,13 +841,15 @@ class BrowserPage:
                 alt = frame.locator(self.css[ref])
                 if alt.count():
                     return alt
+            if not loc.count() and self.labels.get(ref):  # no id or name either: by its label
+                frame.evaluate(REFIND_JS, [ref, self.labels[ref]])
         except Exception:
             pass
         return loc
 
     def scan(self) -> dict:
         out = {"url": self.page.url, "fields": [], "buttons": [], "text": ""}
-        self.frames, self.css = {}, {}
+        self.frames, self.css, self.labels = {}, {}, {}
         for i, frame in enumerate(self.page.frames):
             prefix = f"f{i}"
             if CAPTCHA_FRAME.search(frame.url or ""):
@@ -848,6 +864,8 @@ class BrowserPage:
                 for item in [f] + [o for o in f.get("options") or [] if isinstance(o, dict)]:
                     if item.get("css"):
                         self.css[item["ref"]] = item["css"]
+                if f.get("label") and f.get("type") not in ("radio", "checkbox"):
+                    self.labels[f["ref"]] = f["label"]
             out["buttons"] += snap["buttons"]
             out["text"] = (out["text"] + " " + snap["text"]).strip()[:4000]
             if i and snap["fields"]:
@@ -1304,7 +1322,7 @@ class SignIn:
             el.click(force=True, timeout=4000)
 
     def _press(self, frame, pattern) -> bool:
-        for role in ("button", "link"):
+        for role in ("button", "link", "menuitem"):
             loc = frame.get_by_role(role, name=pattern)
             for i in range(min(loc.count(), 5)):
                 el = loc.nth(i)
@@ -1317,6 +1335,27 @@ class SignIn:
                 self._click(sub.nth(i))
                 return True
         return False
+
+    def _wait_for_form(self, pg, frame, seconds: float = 15) -> int:
+        """After pressing Sign In, wait for its form (Workday draws it slowly, sometimes in a pop-up).
+        Returns how many password boxes show."""
+        self._settle(pg)
+        for _ in range(int(seconds * 2)):
+            n = frame.locator("input[type=password]:visible").count()
+            if n or self._first(frame, EMAIL_BOX) is not None:
+                return n
+            pg.wait_for_timeout(500)
+        return 0
+
+    def _buttons(self, frame) -> str:
+        try:
+            names = frame.evaluate("""() => Array.from(document.querySelectorAll('button, [role=button], a[role=menuitem], [role=menuitem]'))
+              .filter(b => b.getBoundingClientRect().width > 0)
+              .map(b => (b.innerText || b.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().slice(0, 40))
+              .filter(Boolean).slice(0, 12)""")
+            return ", ".join(f"'{n}'" for n in names) or "none"
+        except Exception:
+            return "unknown"
 
     def _settle(self, pg):
         try:
@@ -1342,14 +1381,16 @@ class SignIn:
         pw = frame.locator("input[type=password]:visible")
         if pw.count() >= 2 and not self.create and self._press(frame, SWITCH_TO_SIGN_IN):
             self.log("  switched to the Sign In form")  # Workday opens on "Create Account"
-            self._settle(pg)
+            self._wait_for_form(pg, frame)
             pw = frame.locator("input[type=password]:visible")
         n = pw.count()
         if n == 0 and self._first(frame, EMAIL_BOX) is None and self._press(frame, SWITCH_TO_SIGN_IN):
-            self.log("  opened the Sign In form")  # a page that only shows a Sign In button
-            self._settle(pg)
+            self.log("  pressed Sign In")  # a page that only shows a Sign In button
+            n = self._wait_for_form(pg, frame)
+            if n == 0 and self._first(frame, EMAIL_BOX) is None and self._press(frame, SWITCH_TO_SIGN_IN):
+                self.log("  pressed Sign In again")  # it opened a menu that holds the real Sign In
+                n = self._wait_for_form(pg, frame)
             pw = frame.locator("input[type=password]:visible")
-            n = pw.count()
         if n >= 2:
             if not self.create:
                 return "her", ("This site wants a new account, and creating accounts is off "
@@ -1371,7 +1412,7 @@ class SignIn:
         box = self._email_box(frame)
         if n == 0:  # email first, password on the next step
             if box is None:
-                self.log(f"  couldn't find a sign-in form on {host}")
+                self.log(f"  couldn't find a sign-in form on {host}; its buttons: {self._buttons(frame)}")
                 return "her", ""
             box.fill(login.email)
             asked = datetime.now(timezone.utc)

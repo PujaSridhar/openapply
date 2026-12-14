@@ -111,8 +111,10 @@ def pick_jobs(db, per_site: int = 2, only: list[str] | None = None) -> list:
     return [j for fam in sorted(picked) for j in picked[fam]]
 
 
-def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dict:
-    from .agent import AgentModel, BrowserPage, Result, form_url, open_form, page_closed, run_agent
+def try_one(browser, cfg, db, job, *, use_model: bool = False, sign_in: bool = False, log=print) -> dict:
+    """Fill page 1 of one live form with test details. With sign_in, it instead signs in with your saved
+    login where the site asks for one, and stops right there (nothing is filled into your account)."""
+    from .agent import AgentModel, BrowserPage, Result, SignIn, form_url, open_form, page_closed, run_agent
     from .resume import Resume
     url = form_url(job, cfg.sources.get("greenhouse"))
     row = {"company": job.company, "title": job.title, "site": family(url),
@@ -126,10 +128,24 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dic
         page = DryPage(BrowserPage(pg))
         model = AgentModel(cfg, db) if use_model else None
         res = Result()
+        signer = None
+        if sign_in:
+            lines: list[str] = []
+            row["sign_in_log"] = lines
+            real = SignIn(cfg, log=lines.append)
+
+            def sign_and_stop(dry):
+                outcome, why = real(dry.page)  # the real page: signing in presses the site's own buttons
+                row["signed_in"] = outcome == "done"
+                if why:
+                    lines.append("  " + why)
+                dry.stopped_at = "after signing in" if outcome == "done" else "at sign-in"
+                raise Stop()  # never fill test details into your real account
+            signer = sign_and_stop
         try:
             run_agent(page, job, values=dict(TEST_VALUES), facts={}, resume=Resume(text=""),
                       resume_upload=_test_resume(cfg.data_dir), model=model, db=db, track="selftest",
-                      max_pages=1, log=lambda *a: None, result=res)
+                      max_pages=1, log=lambda *a: None, result=res, signer=signer)
         except Stop:
             pass
         row["sign_in"] = page.signin
@@ -193,6 +209,8 @@ def sort_left(left: list[dict]) -> tuple[list[str], list[str]]:
 def verdict(row: dict) -> str:
     if row["error"]:
         return "ERROR"
+    if "signed_in" in row:
+        return "SIGNED IN" if row["signed_in"] else "SIGN-IN FAILED"
     if row["sign_in"]:
         return "SIGN-IN"
     if not row["form"] and not row["filled"]:
@@ -220,6 +238,8 @@ def report(rows: list[dict]) -> str:
             out.append(f"    yours by design: {q}")
         if r.get("stopped_at"):
             out.append(f"    stopped at: {r['stopped_at']}")
+        for line in r.get("sign_in_log", [])[:12]:
+            out.append(f"    sign-in:{line}")
         for e in r.get("box_errors", [])[:3]:
             out.append(f"    why a box refused: {e}")
         if r.get("note"):

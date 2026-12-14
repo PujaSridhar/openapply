@@ -375,6 +375,8 @@ openapply selftest
 
 This opens a few real application forms from your job list (two per application site: Greenhouse, Ashby, Lever, Workday and so on), fills the first page with made-up details (Test Applicant, test.applicant@example.com), and closes each tab. It never presses Next, Submit or Sign In, never uploads a file, never signs in and never asks a model (add `--model` if you want that too). The report lands in `data/selftest-<date>.txt`: for each site, whether the form showed, how many fields were filled and left, whether a sign-in came first, and any error. It holds the sites' question labels and counts, nothing of yours, so you can share it in an issue to get a site fixed.
 
+To check that your saved login works on a site that asks you to sign in first (Workday, for example), run `openapply selftest --site workday --sign-in`. It signs in with the login you saved with `openapply creds set`, stops the moment it's signed in, and fills nothing into your account. The report shows each sign-in step, never the password.
+
 If anything crashes, OpenApply prints one line and keeps the details in `data/errors.log`.
 
 ### Run it on a schedule
