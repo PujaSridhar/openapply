@@ -87,14 +87,14 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
     return {"matches": matches, "needs": needs, "pipeline": pipeline, "apps": apps, "follow": follow,
             "applied_total": applied_total, "responded": responded, "blockers": blockers.most_common(8),
             "min_score": min_score, "generated": now, "age_days": age_days, "undated": undated,
-            "show_track": len(cfg.tracks()) > 1, "calls": db.calls_by_provider(),
+            "show_track": len(cfg.tracks()) > 1, "calls": db.calls_by_provider(), "agent": agent_status(cfg),
             "providers": [str(x).lower() for x in cfg.agent.get("providers") or []],
             "limits": {k.lower(): v for k, v in (cfg.agent.get("daily_limit") or {}).items()}}
 
 
 AGENT_NOTICES = {
     "started": "The apply agent is opening that job in a new browser window. It fills the form and stops before "
-               "Submit; the details go to data/agent.log.",
+               "Submit. Reload this page to see how it went.",
     "busy": "The apply agent is already working on another application. Finish that one (close its browser "
             "window), then press Apply again.",
     "noplaywright": 'The apply agent needs Playwright. In your terminal: pip install -e ".[apply]" then '
@@ -103,6 +103,33 @@ AGENT_NOTICES = {
              "then start it again. Without a key the agent only fills what your settings answer.",
     "nojob": "That job wasn't found. Reload the page and try again.",
 }
+
+
+def agent_status(cfg) -> dict | None:
+    try:
+        return json.loads((cfg.data_dir / "agent-status.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def agent_line(st: dict | None) -> str:
+    """One plain sentence on what the last Apply did."""
+    if not st:
+        return ""
+    job = f"{st.get('title', '')} at {st.get('company', '')}"
+    filled, left = st.get("filled", 0), st.get("left", 0)
+    msg = st.get("message") or ""
+    return {
+        "running": f"Last Apply: working on {job}. Its browser window is open.",
+        "submitted": f"Last Apply: {job}, marked as applied after you submitted it.",
+        "ready": f"Last Apply: {job}. Filled {filled}, left {left} for you; not submitted yet.",
+        "no_form": f"Last Apply: {job}. No application form showed (often a sign-in or create-account page "
+                   "comes first), so nothing was filled.",
+        "stalled": f"Last Apply: {job}. Filled {filled}, then the form didn't move on; the rest is yours.",
+        "too_many_pages": f"Last Apply: {job}. Filled {filled} over many pages; the rest is yours.",
+        "stopped": f"Last Apply: {job}. You stopped it.",
+        "error": f"Last Apply: {job} didn't start: {msg}",
+    }.get(st.get("state"), "") + (f" ({msg})" if msg and st.get("state") not in ("error",) else "")
 
 
 def calls_line(data: dict) -> str:
@@ -169,6 +196,8 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
     out.append(f"<h2>Best new matches <span class='muted'>(score {data['min_score']}+)</span></h2>")
     if served and notice in AGENT_NOTICES:
         out.append(f"<p class='notice'>{_e(AGENT_NOTICES[notice])}</p>")
+    if served and token and agent_line(data.get("agent")):
+        out.append(f"<p class='notice'>{_e(agent_line(data.get('agent')))}</p>")
     if served and token and calls_line(data):
         out.append(f"<p class='muted' style='font-size:13px'>{_e(calls_line(data))}</p>")
     if served:

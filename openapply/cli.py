@@ -226,7 +226,41 @@ def cmd_kit(args):
         print(f"  ! {f}")
 
 
+AGENT_STATUS = "agent-status.json"
+
+
+def write_agent_status(cfg, **info) -> None:
+    """What the last Apply did, for the dashboard to show."""
+    import json
+    from datetime import datetime, timezone
+    info["at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    try:
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.data_dir / AGENT_STATUS).write_text(json.dumps(info), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def cmd_apply_agent(cfg, db, uid):
+    job = db.get_job(uid)
+    who = {"company": job.company, "title": job.title}
+    write_agent_status(cfg, state="running", **who)
+    try:
+        result = _apply_agent(cfg, db, uid)
+    except KeyboardInterrupt:
+        write_agent_status(cfg, state="stopped", **who)
+        print("\nStopped.")
+        return
+    except Exception as e:  # say why on the dashboard, not only in a traceback
+        write_agent_status(cfg, state="error", message=str(e)[:300], **who)
+        raise
+    filled = sum(len(p["filled"]) for p in result.pages)
+    left = sum(len(p["left"]) for p in result.pages)
+    write_agent_status(cfg, state=result.outcome, filled=filled, left=left, calls=result.model_calls,
+                       message="; ".join(result.notes)[:300], **who)
+
+
+def _apply_agent(cfg, db, uid):
     from .agent import apply_with_agent, write_log
     from .apply import load_answers
     from .tailor import build_kit, write_kit
@@ -255,6 +289,9 @@ def cmd_apply_agent(cfg, db, uid):
         print("Marked as applied. The tracker will pick up replies.")
     elif result.outcome == "ready":
         print("Not marked as applied. Run `openapply mark <id> applied` once you submit it.")
+    elif result.outcome == "no_form":
+        print("No application form showed, so nothing was filled.")
+    return result
 
 
 def cmd_apply(args):

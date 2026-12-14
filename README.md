@@ -196,8 +196,12 @@ openapply dashboard                # start it from the same terminal
 
 What happens:
 
-1. A browser window opens on the job's application form. It uses its own
-   profile in `data/browser`, so a site you sign in to stays signed in.
+1. A browser window opens on the job's application form, not just the
+   posting (it presses Apply or Apply Manually if it has to, and looks inside
+   embedded forms too). It uses its own profile in `data/browser`, so a site
+   you sign in to stays signed in. Workday sites ask you to sign in or create
+   an account first: the agent waits while you do that yourself, then carries
+   on when you press Continue on its banner.
 2. On each page it fills what your settings already answer (name, contact
    details, links, work authorization, sponsorship, notice period, salary,
    relocation, how you heard), uploads the resume chosen for that job, and
@@ -212,6 +216,8 @@ What happens:
    Submit yourself. Press **I submitted it** on the banner and the job is
    marked applied.
 
+The dashboard says what the last Apply did (for example how many answers it
+filled, or that no form showed), and `data/agent.log` has the details.
 Fields it filled get a green outline, and required ones it left get an orange
 one. A log of what it filled and what it left, with the reason, is saved as
 `agent-log.json` in the job's kit folder.

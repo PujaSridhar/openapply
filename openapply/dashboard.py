@@ -434,9 +434,11 @@ def start_agent(config_path: Path, ref: str, popen=None) -> str:
     has_model = any(p == "ollama" or os.environ.get(LLM_PRESETS[p][2] or "_") for p in providers if p in LLM_PRESETS)
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     log = open(cfg.data_dir / "agent.log", "a", encoding="utf-8")
+    # -u: lines reach agent.log as they happen. New session: Ctrl+C on the dashboard doesn't kill the agent.
     _AGENT["proc"] = (popen or subprocess.Popen)(
-        [sys.executable, "-m", "openapply.cli", "--config", str(config_path), "apply", uid, "--agent"],
-        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        [sys.executable, "-u", "-m", "openapply.cli", "--config", str(config_path), "apply", uid, "--agent"],
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"})
     return "started" if has_model else "nokey"
 
 

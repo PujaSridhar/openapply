@@ -399,3 +399,62 @@ def test_start_agent_runs_one_at_a_time(setup, tmp_path):
     assert started[0][-3:] == ["apply", j.uid, "--agent"]
     assert start_agent(path, j.dedupe_key[:7], popen=popen) == "busy"
     agent_state["proc"] = None
+
+
+# ---- getting to the form ---------------------------------------------------------------------------
+
+def test_form_url_goes_to_the_form_itself():
+    from openapply.agent import form_url
+    gh = job(source="greenhouse", source_id="123", company="Stripe", url="https://stripe.com/jobs/search?gh_jid=123")
+    assert form_url(gh, ["anthropic", "stripe"]) == "https://boards.greenhouse.io/embed/job_app?for=stripe&token=123"
+    gh2 = job(source="greenhouse", source_id="9", company="Anthropic",
+              url="https://job-boards.greenhouse.io/anthropic/jobs/9")
+    assert "for=anthropic&token=9" in form_url(gh2, [])
+    scale = job(source="greenhouse", source_id="5", company="Scale AI", url="https://scale.com/careers/5")
+    assert "for=scaleai" in form_url(scale, [{"token": "scaleai", "name": "Scale AI"}])
+    unknown = job(source="greenhouse", source_id="7", company="Zeta", url="https://zeta.com/careers/7")
+    assert form_url(unknown, ["stripe"]) == "https://zeta.com/careers/7"
+    ashby = job(source="ashby", url="https://jobs.ashbyhq.com/openai/abc-123")
+    assert form_url(ashby) == "https://jobs.ashbyhq.com/openai/abc-123/application"
+    lever = job(source="lever", url="https://jobs.lever.co/spotify/xyz")
+    assert form_url(lever) == "https://jobs.lever.co/spotify/xyz/apply"
+    wd = job(source="workday", url="https://intel.wd1.myworkdayjobs.com/en-US/External/job/X",
+             apply_url="https://intel.wd1.myworkdayjobs.com/en-US/External/job/X/apply")
+    assert form_url(wd).endswith("/apply")
+
+
+def test_no_form_on_the_page_is_not_treated_as_done(setup):
+    start = {"url": "https://intel.wd1.myworkdayjobs.com/x/apply", "fields": [],
+             "buttons": ["Apply Manually", "Autofill with Resume"], "text": "Start Your Application"}
+    page = FakePage([start], pause_answers=["Continue", "Stop"])
+    res = run(page, setup)
+    assert res.outcome == "no_form" and res.pages == []
+    assert "can't see an application form" in page.pauses[0]
+    assert not any("press Submit yourself" in p for p in page.pauses)
+
+
+def test_form_that_shows_after_she_presses_continue_gets_filled(setup):
+    start = {"url": "u", "fields": [], "buttons": ["Apply Manually"], "text": "Start Your Application"}
+
+    class Later(FakePage):
+        def pause(self, message, choices):
+            if "can't see an application form" in message:
+                self.pauses.append(message)
+                self.i = 1  # she pressed Apply Manually and signed in; the form is showing
+                return "Continue"
+            return super().pause(message, choices)
+
+    page = Later([start, greenhouse()], pause_answers=["Not yet"])
+    res = run(page, setup, FakeSession([(200, {})]))
+    assert res.outcome == "ready" and any(a[1] == "First Name *" for a in page.actions)
+
+
+def test_dashboard_says_what_the_last_apply_did(setup):
+    cfg, db, *_ = setup
+    from openapply.cli import write_agent_status
+    write_agent_status(cfg, state="no_form", company="Intel", title="Tools Engineer")
+    html = render_html(gather(db, cfg), served=True, token="tok")
+    assert "Last Apply: Tools Engineer at Intel. No application form showed" in html
+    write_agent_status(cfg, state="error", company="Intel", title="Tools Engineer",
+                       message="The agent's browser isn't installed. In Terminal: playwright install chromium")
+    assert "playwright install chromium" in render_html(gather(db, cfg), served=True, token="tok")

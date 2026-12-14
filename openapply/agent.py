@@ -410,7 +410,7 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
               max_pages: int = 12, log=print) -> Result:
     """Drive one application. `page` is a BrowserPage (or a fake one in tests)."""
     res = Result()
-    stalls = 0
+    stalls = no_form = 0
     allowed_text = json.dumps(facts, ensure_ascii=False) + f" {years:g}"
     for _ in range(max_pages):
         snap = page.scan()
@@ -421,6 +421,23 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
             if choice != "Continue":
                 res.outcome = "stopped"
                 return res
+            continue
+
+        questions = [f for f in snap.get("fields") or [] if (f.get("type") or "") not in SKIP_TYPES]
+        if not questions and not res.pages:
+            no_form += 1
+            log("  no application form on this page")
+            if no_form > 4:
+                res.outcome = "no_form"
+                return res
+            choice = page.pause("I can't see an application form yet, so nothing is filled. If the site asks you to "
+                                "sign in or create an account, do that yourself. If there's an Apply or Apply "
+                                "Manually button, press it. When the form's first page shows, press Continue.",
+                                ["Continue", "Stop"])
+            if choice != "Continue":
+                res.outcome = "no_form"
+                return res
+            page.settle()
             continue
 
         saved = db.saved_answers(track)
@@ -508,7 +525,7 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
 # ---- the real browser -------------------------------------------------------------------------
 
 SCAN_JS = r"""
-() => {
+(prefix) => {
   const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
                       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const clean = t => (t || '').replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -525,10 +542,11 @@ SCAN_JS = r"""
     return clean(t);
   };
   const out = []; let n = 0; const groups = {};
-  const tag = el => { const id = 'oa-' + (n++); el.setAttribute('data-openapply', id); return id; };
+  const tag = el => { const id = prefix + (n++); el.setAttribute('data-openapply', id); return id; };
   for (const el of document.querySelectorAll('input, textarea, select')) {
-    const type = (el.tagName === 'TEXTAREA' ? 'textarea' : el.tagName === 'SELECT' ? 'select'
+    let type = (el.tagName === 'TEXTAREA' ? 'textarea' : el.tagName === 'SELECT' ? 'select'
                   : (el.getAttribute('type') || 'text')).toLowerCase();
+    if (el.tagName === 'INPUT' && el.getAttribute('role') === 'combobox') type = 'combobox';  // searchable dropdowns
     if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) continue;
     if (type !== 'file' && !vis(el)) continue;
     const required = el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(labelOf(el));
@@ -591,21 +609,43 @@ BANNER_JS = r"""
 COLORS = {"done": "#2e9d5b", "todo": "#e8912d", "skip": "transparent"}
 
 
+FIELDS_JS = """() => Array.from(document.querySelectorAll('input:not([type=hidden]), textarea, select, [role=combobox]'))
+  .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length"""
+
+
 class BrowserPage:
-    """The few things the agent does in a real browser, through Playwright."""
+    """The few things the agent does in a real browser, through Playwright.
+
+    Forms often sit inside an iframe (Greenhouse forms on a company's own careers page,
+    for example), so every scan looks at the page and all of its frames.
+    """
 
     def __init__(self, page):
         self.page = page
+        self.frames: dict = {}
+
+    def _frame(self, ref):
+        return self.frames.get(ref.split("-")[0], self.page.main_frame)
 
     def _loc(self, ref):
-        return self.page.locator(f'[data-openapply="{ref}"]')
+        return self._frame(ref).locator(f'[data-openapply="{ref}"]')
 
     def scan(self) -> dict:
-        try:
-            return self.page.evaluate(SCAN_JS)
-        except Exception:
-            self.settle()
-            return self.page.evaluate(SCAN_JS)
+        out = {"url": self.page.url, "fields": [], "buttons": [], "text": ""}
+        self.frames = {}
+        for i, frame in enumerate(self.page.frames):
+            prefix = f"f{i}"
+            try:
+                snap = frame.evaluate(SCAN_JS, prefix + "-")
+            except Exception:
+                continue
+            self.frames[prefix] = frame
+            out["fields"] += snap["fields"]
+            out["buttons"] += snap["buttons"]
+            out["text"] = (out["text"] + " " + snap["text"]).strip()[:4000]
+            if i and snap["fields"]:
+                out["url"] = frame.url or out["url"]
+        return out
 
     def fill(self, ref, value) -> bool:
         try:
@@ -630,14 +670,15 @@ class BrowserPage:
             if loc.evaluate("e => e.tagName") == "SELECT":
                 loc.select_option(label=value)
                 return True
-            # a custom dropdown (Workday and others): open it, then pick the option by its text
+            # a custom dropdown (Workday, newer Greenhouse forms...): open it, then pick the option by its text
+            frame = self._frame(ref)
             loc.click()
             self.page.wait_for_timeout(500)
-            option = self.page.get_by_role("option", name=value, exact=True)
+            option = frame.get_by_role("option", name=value, exact=True)
             if option.count() == 0:
                 self.page.keyboard.type(value[:40], delay=30)
                 self.page.wait_for_timeout(800)
-                option = self.page.get_by_role("option").filter(has_text=value)
+                option = frame.get_by_role("option").filter(has_text=value)
             if option.count() >= 1:
                 option.first.click()
                 return True
@@ -657,15 +698,22 @@ class BrowserPage:
     def click(self, text) -> None:
         if is_forbidden_button(text):  # the last guard: these are never pressed
             raise RuntimeError(f"refusing to press '{text}'")
-        btn = self.page.get_by_role("button", name=text, exact=True)
-        (btn.first if btn.count() else self.page.get_by_text(text, exact=True).first).click()
+        for frame in self.page.frames:
+            try:
+                btn = frame.get_by_role("button", name=text, exact=True)
+                if btn.count():
+                    btn.first.click()
+                    return
+            except Exception:
+                continue
+        self.page.get_by_text(text, exact=True).first.click()
 
     def settle(self) -> None:
         try:
             self.page.wait_for_load_state("domcontentloaded", timeout=15000)
         except Exception:
             pass
-        self.page.wait_for_timeout(2000)
+        wait_for_fields(self.page, 8)
 
     def pause(self, message: str, choices: list[str]) -> str:
         """Show a banner in the page and wait for a press. Survives page changes; closing the window stops."""
@@ -678,29 +726,103 @@ class BrowserPage:
                 if self.page.is_closed():
                     return "closed"
                 if "Execution context was destroyed" in str(e) or "navigation" in str(e).lower():
-                    self.settle()  # she moved to another page (for example after signing in): show it again
-                    continue
+                    try:
+                        self.page.wait_for_load_state("domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                    continue  # she moved to another page (for example after signing in): show it again
                 return "closed"
 
 
-def open_form(page, url: str, log=print) -> None:
-    """Go to the posting and open its application form (never presses anything that submits)."""
+def count_fields(page) -> int:
+    n = 0
+    for frame in page.frames:
+        try:
+            n += frame.evaluate(FIELDS_JS)
+        except Exception:
+            continue
+    return n
+
+
+def wait_for_fields(page, seconds: float, at_least: int = 2) -> bool:
+    """Wait until the page (or one of its frames) shows a form. Single-page apps render late."""
+    end = time.monotonic() + seconds
+    while True:
+        if count_fields(page) >= at_least:
+            return True
+        if time.monotonic() >= end:
+            return False
+        page.wait_for_timeout(700)
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def greenhouse_board(job, boards: list | None) -> str | None:
+    m = re.search(r"greenhouse\.io/(?!embed)([A-Za-z0-9_-]+)/jobs/", job.url or "")
+    if m:
+        return m.group(1)
+    key = _squash(job.company)
+    for entry in boards or []:
+        token = entry["token"] if isinstance(entry, dict) else str(entry)
+        name = entry.get("name", "") if isinstance(entry, dict) else ""
+        if key and key in (_squash(token), _squash(name)):
+            return token
+    return None
+
+
+def form_url(job, boards: list | None = None) -> str:
+    """The page where the application form itself lives, not the posting."""
+    url = job.apply_url or job.url
+    if job.source == "greenhouse":
+        board = greenhouse_board(job, boards)
+        if board:  # the form on its own, even when the posting lives on the company's site
+            return f"https://boards.greenhouse.io/embed/job_app?for={board}&token={job.source_id}"
+    if job.source == "lever":
+        base = (job.url or url).split("?")[0].rstrip("/")
+        return base if base.endswith("/apply") else base + "/apply"
+    if job.source == "ashby":
+        base = (job.url or url).split("?")[0].rstrip("/")
+        if "ashbyhq.com" in base:
+            return base if base.endswith("/application") else base + "/application"
+    return url
+
+
+# Buttons and links that open the form from a posting page. Only pressed while no form is showing.
+OPENERS = [r"^apply manually$", r"^apply( now| for this job| to this job| for this (role|position))?$",
+           r"^i'?m interested$", r"^application$", r"^start (your )?application$"]
+
+
+def open_form(page, url: str, log=print) -> bool:
+    """Go to the form. Returns True when a form is showing. Never presses anything on a page that has one."""
+    from urllib.parse import urljoin
     page.goto(url, wait_until="domcontentloaded")
-    page.wait_for_timeout(2500)
-    if page.locator("form input, form textarea").count() >= 3:
-        return
-    for text in ("Apply for this job", "Apply now", "Apply to this job", "Apply"):
-        for role in ("link", "button"):
-            btn = page.get_by_role(role, name=text, exact=True)
-            if btn.count() > 0:
-                btn.first.click()
-                page.wait_for_timeout(2500)
-                # Workday asks how to apply; filling by hand keeps everything visible to you.
-                manual = page.get_by_role("button", name="Apply Manually")
-                if manual.count() > 0:
-                    manual.first.click()
-                    page.wait_for_timeout(2500)
-                return
+    if wait_for_fields(page, 15):
+        return True
+    for _ in range(3):  # e.g. posting -> Apply -> Workday's "Apply Manually"
+        pressed = False
+        for pattern in OPENERS:
+            for role in ("button", "link", "tab"):
+                try:
+                    loc = page.get_by_role(role, name=re.compile(pattern, re.I))
+                    if not loc.count() or not loc.first.is_visible():
+                        continue
+                    href = loc.first.get_attribute("href") if role == "link" else None
+                    if href and not href.startswith(("#", "javascript")):
+                        page.goto(urljoin(page.url, href), wait_until="domcontentloaded")  # same tab, not a new one
+                    else:
+                        loc.first.click()
+                    log(f"  pressed '{pattern.strip('^$')}' to open the form")
+                    pressed = True
+                    break
+                except Exception:
+                    continue
+            if pressed:
+                break
+        if not pressed or wait_for_fields(page, 15):
+            break
+    return count_fields(page) >= 2
 
 
 def apply_with_agent(cfg, db, job, *, track: dict, resume, answers: dict, log=print) -> Result:
@@ -713,16 +835,23 @@ def apply_with_agent(cfg, db, job, *, track: dict, resume, answers: dict, log=pr
         log("! No model is set up, so only fields your settings answer will be filled: " + "; ".join(model.problems))
     values = values_for(cfg.profile, answers)
     upload = track.get("resume_upload")
-    url = job.apply_url or job.url
-    if job.source == "lever" and not url.rstrip("/").endswith("apply"):
-        url = url.rstrip("/") + "/apply"
+    url = form_url(job, cfg.sources.get("greenhouse"))
     browser_dir = cfg.data_dir / "browser"
     browser_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(str(browser_dir), headless=False, viewport=None)
+        try:
+            ctx = p.chromium.launch_persistent_context(str(browser_dir), headless=False, viewport=None)
+        except Exception as e:
+            if "executable doesn't exist" in str(e).lower() or "playwright install" in str(e).lower():
+                raise ConfigError("The agent's browser isn't installed. In Terminal: playwright install chromium") from e
+            if "lock" in str(e).lower() or "already in use" in str(e).lower():
+                raise ConfigError("The agent's browser is already open from an earlier Apply. Close that window "
+                                  "and press Apply again.") from e
+            raise
         pg = ctx.pages[0] if ctx.pages else ctx.new_page()
         log(f"Opening {url}")
-        open_form(pg, url, log)
+        if open_form(pg, url, log):
+            log("  form found")
         result = run_agent(BrowserPage(pg), job, values=values, facts=answers, resume=resume, resume_upload=upload,
                            model=model, db=db, track=track["name"],
                            years=float(cfg.profile.get("years_experience") or 0),
