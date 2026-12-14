@@ -216,6 +216,12 @@ What happens:
    Submit yourself. Press **I submitted it** on the banner and the job is
    marked applied.
 
+The agent's browser window stays open after a form is ready, so you can
+finish it. Press **Apply** on another job and that one opens in a new tab of
+the same window. Close all its tabs (or quit it with Cmd+Q) when you're done.
+Search-as-you-type boxes, such as a location, get a few letters typed and the
+matching suggestion picked.
+
 The dashboard says what the last Apply did (for example how many answers it
 filled, or that no form showed), and `data/agent.log` has the details.
 Fields it filled get a green outline, and required ones it left get an orange

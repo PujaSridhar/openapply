@@ -9,6 +9,7 @@ sections of your config.yaml and keeps the old file as config.yaml.bak.
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import secrets
@@ -417,9 +418,6 @@ def start_agent(config_path: Path, ref: str, popen=None) -> str:
     from .db import DB
     if not re.fullmatch(r"[0-9a-f]{4,40}", ref or ""):
         return "nojob"
-    proc = _AGENT["proc"]
-    if proc is not None and proc.poll() is None:
-        return "busy"
     if popen is None and importlib.util.find_spec("playwright") is None:
         return "noplaywright"
     cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
@@ -439,7 +437,16 @@ def start_agent(config_path: Path, ref: str, popen=None) -> str:
         [sys.executable, "-u", "-m", "openapply.cli", "--config", str(config_path), "apply", uid, "--agent"],
         stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
         env={**os.environ, "PYTHONUNBUFFERED": "1"})
-    return "started" if has_model else "nokey"
+    if not has_model:
+        return "nokey"
+    try:  # the agent's browser is still open from an earlier Apply: the job goes to a new tab there
+        st = json.loads((cfg.data_dir / "agent-status.json").read_text(encoding="utf-8"))
+        from .agent import pid_alive
+        if st.get("open") and pid_alive(st.get("pid")):
+            return "queued"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return "started"
 
 
 def make_handler(config_path: Path, token: str):

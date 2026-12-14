@@ -241,27 +241,61 @@ def write_agent_status(cfg, **info) -> None:
         pass
 
 
-def cmd_apply_agent(cfg, db, uid):
-    job = db.get_job(uid)
-    who = {"company": job.company, "title": job.title}
-    write_agent_status(cfg, state="running", **who)
+def read_agent_status(cfg) -> dict:
+    import json
     try:
-        result = _apply_agent(cfg, db, uid)
+        return json.loads((cfg.data_dir / AGENT_STATUS).read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_apply_agent(cfg, db, uid):
+    import json
+    from .agent import NEXT_JOB, AgentBrowser, pid_alive
+    job = db.get_job(uid)
+    held = read_agent_status(cfg)
+    if held.get("open") and held.get("pid") != os.getpid() and pid_alive(held.get("pid")):
+        # The agent's browser is already open from an earlier Apply: hand it this job for a new tab.
+        (cfg.data_dir / NEXT_JOB).write_text(json.dumps({"uid": uid}), encoding="utf-8")
+        print(f"Apply agent: {job.title} at {job.company}. Handed to the agent browser that's already open; "
+              "it opens in a new tab as soon as the current application is ready for you.")
+        return
+    try:
+        (cfg.data_dir / NEXT_JOB).unlink()  # a request nobody picked up
+    except OSError:
+        pass
+    pid = os.getpid()
+    who = {"company": job.company, "title": job.title}
+    write_agent_status(cfg, state="running", pid=pid, open=True, **who)
+    try:
+        with AgentBrowser(cfg, log=print) as browser:
+            while uid:
+                job = db.get_job(uid)
+                who = {"company": job.company, "title": job.title}
+                write_agent_status(cfg, state="running", pid=pid, open=True, **who)
+                result = _apply_agent(cfg, db, uid, browser)
+                filled = sum(len(p["filled"]) for p in result.pages)
+                left = sum(len(p["left"]) for p in result.pages)
+                done = dict(state=result.outcome, filled=filled, left=left, calls=result.model_calls,
+                            message="; ".join(result.notes)[:300], **who)
+                write_agent_status(cfg, pid=pid, open=True, **done)
+                print("The browser stays open for you. Close its tabs (or quit it) when you're done; "
+                      "pressing Apply on another job opens that one in a new tab here.")
+                uid = browser.wait_for_next()
+                if uid:
+                    print()
+        write_agent_status(cfg, open=False, **done)
+        print("Agent browser closed.")
     except KeyboardInterrupt:
         write_agent_status(cfg, state="stopped", **who)
         print("\nStopped.")
-        return
     except Exception as e:  # say why on the dashboard, not only in a traceback
         write_agent_status(cfg, state="error", message=str(e)[:300], **who)
         raise
-    filled = sum(len(p["filled"]) for p in result.pages)
-    left = sum(len(p["left"]) for p in result.pages)
-    write_agent_status(cfg, state=result.outcome, filled=filled, left=left, calls=result.model_calls,
-                       message="; ".join(result.notes)[:300], **who)
 
 
-def _apply_agent(cfg, db, uid):
-    from .agent import apply_with_agent, write_log
+def _apply_agent(cfg, db, uid, browser):
+    from .agent import fill_job, write_log
     from .apply import load_answers
     from .tailor import build_kit, write_kit
     job, score = db.get_job(uid), db.score_for(uid)
@@ -277,11 +311,11 @@ def _apply_agent(cfg, db, uid):
     if len(cfg.tracks()) > 1:
         print(f"Using your '{track['name']}' resume")
     print(f"Apply agent: {job.title} at {job.company}. It fills the form and stops before Submit.")
-    result = apply_with_agent(cfg, db, job, track=track, resume=resume, answers=load_answers(kit_dir))
+    result = fill_job(browser, cfg, db, job, track=track, resume=resume, answers=load_answers(kit_dir))
     log_path = write_log(result, kit_dir)
     filled = sum(len(p["filled"]) for p in result.pages)
     left = sum(len(p["left"]) for p in result.pages)
-    print(f"\nDone: {len(result.pages)} page(s), filled {filled}, left {left} for you, "
+    print(f"Done: {len(result.pages)} page(s), filled {filled}, left {left} for you, "
           f"{result.model_calls} model call(s). Log: {log_path}")
     db.add_event(uid, "agent", detail=f"{result.outcome}: filled {filled}, left {left}, calls {result.model_calls}")
     if result.outcome == "submitted":

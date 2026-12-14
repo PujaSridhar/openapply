@@ -6,6 +6,7 @@ action, and FakeSession plays the model's HTTP API.
 
 import copy
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,7 @@ class FakePage:
     def _field(self, ref):
         return next(f for f in self.snaps[self.i]["fields"] if f["ref"] == ref)
 
-    def fill(self, ref, value):
+    def fill(self, ref, value, label=""):
         self.actions.append(("fill", self._field(ref)["label"], value))
         self._field(ref)["value"] = value
         return True
@@ -72,8 +73,10 @@ class FakePage:
     def settle(self):
         pass
 
-    def pause(self, message, choices):
+    def pause(self, message, choices, interrupt=None):
         self.pauses.append(message)
+        if interrupt and interrupt():
+            return "next"
         if "Sign in" in message:  # she signs in herself; the form shows next
             self.i += 1
         return self.pause_answers.pop(0) if self.pause_answers else choices[0]
@@ -368,12 +371,12 @@ def test_dashboard_apply_button_and_counter(setup):
     html = render_html(gather(db, cfg), served=True, token="tok", notice="started")
     assert "action='/apply'" in html and "value='tok'" in html and f"value='{j.dedupe_key[:7]}'" in html
     assert "Model calls today: gemini 1/20" in html
-    assert "opening that job in a new browser window" in html
+    assert "opening that job in its browser window" in html
     static = render_html(gather(db, cfg))
     assert "action='/apply'" not in static and "--agent" in static
 
 
-def test_start_agent_runs_one_at_a_time(setup, tmp_path):
+def test_start_agent_hands_jobs_to_the_open_browser(setup, tmp_path):
     cfg, db, *_ = setup
     import yaml
     path = tmp_path / "config.yaml"
@@ -397,7 +400,11 @@ def test_start_agent_runs_one_at_a_time(setup, tmp_path):
     assert start_agent(path, "zz<script>", popen=popen) == "nojob"
     assert start_agent(path, j.dedupe_key[:7], popen=popen) == "started"
     assert started[0][-3:] == ["apply", j.uid, "--agent"]
-    assert start_agent(path, j.dedupe_key[:7], popen=popen) == "busy"
+    # the agent's browser is still open from that run: the next job goes to a new tab there
+    (tmp_path / "data" / "agent-status.json").write_text(json.dumps({"state": "ready", "open": True,
+                                                                      "pid": os.getpid()}))
+    assert start_agent(path, j.dedupe_key[:7], popen=popen) == "queued"
+    assert len(started) == 2
     agent_state["proc"] = None
 
 
@@ -437,12 +444,12 @@ def test_form_that_shows_after_she_presses_continue_gets_filled(setup):
     start = {"url": "u", "fields": [], "buttons": ["Apply Manually"], "text": "Start Your Application"}
 
     class Later(FakePage):
-        def pause(self, message, choices):
+        def pause(self, message, choices, interrupt=None):
             if "can't see an application form" in message:
                 self.pauses.append(message)
                 self.i = 1  # she pressed Apply Manually and signed in; the form is showing
                 return "Continue"
-            return super().pause(message, choices)
+            return super().pause(message, choices, interrupt)
 
     page = Later([start, greenhouse()], pause_answers=["Not yet"])
     res = run(page, setup, FakeSession([(200, {})]))
@@ -484,3 +491,66 @@ def test_human_checks_are_never_scanned_and_the_banner_gets_out_of_the_way():
     assert len(snap["fields"]) == 1 and not page.frames[1].evaluated
     assert CAPTCHA_FRAME.search("https://challenges.cloudflare.com/turnstile/v0/x")
     assert "top:12px" in BANNER_JS and "Hide" in BANNER_JS and "bottom:" not in BANNER_JS
+
+
+# ---- one agent browser, many jobs; search-as-you-type boxes --------------------------------------------
+
+def test_location_suggestion_is_picked_by_city():
+    from openapply.agent import pick_suggestion, suggestion_query
+    opts = ["Bengaluru Rural, Karnataka, India", "Bengaluru, Karnataka, India", "Bangalore Road, Texas, USA"]
+    assert suggestion_query("Bengaluru, India") == "Bengaluru"
+    assert pick_suggestion(opts, "Bangalore, India") == 1
+    assert pick_suggestion(opts, "Bengaluru, Karnataka, India") == 1
+    assert pick_suggestion(["Hyderabad, Telangana, India"], "Bengaluru, India") is None
+    assert pick_suggestion([], "Bengaluru") is None
+
+
+def test_optional_preferred_name_is_left_blank_quietly():
+    from openapply.agent import plan_known
+    fields = [{"ref": "a", "label": "Preferred Name (if applicable)", "type": "text"},
+              {"ref": "b", "label": "Preferred name", "type": "text", "required": True}]
+    steps, ask = plan_known(fields, {}, {}, None)
+    assert [f["ref"] for f in ask] == ["b"] and steps == []
+
+
+def test_a_new_apply_lets_go_of_the_ready_note(setup):
+    page = FakePage([greenhouse()])
+    res = run_agent(page, job(), values=VALUES, facts={}, resume=setup[2], resume_upload=None, model=None,
+                    db=setup[1], track="default", log=lambda *a: None, wants_next=lambda: True)
+    assert res.outcome == "ready" and "press Submit yourself" in page.pauses[-1]
+
+
+def test_stale_browser_lock_is_cleared_and_a_live_one_is_not(tmp_path):
+    from openapply.agent import browser_lock, take_next
+    d = tmp_path / "browser"
+    d.mkdir()
+    assert browser_lock(d) == "free"
+    os.symlink("mac-999999", d / "SingletonLock")
+    assert browser_lock(d) == "cleared" and not (d / "SingletonLock").is_symlink()
+    os.symlink(f"mac-{os.getpid()}", d / "SingletonLock")
+    assert browser_lock(d) == "held"
+    nxt = tmp_path / "agent-next.json"
+    nxt.write_text(json.dumps({"uid": "<script>"}))
+    assert take_next(nxt) is None and not nxt.exists()
+    nxt.write_text(json.dumps({"uid": "abc123"}))
+    assert take_next(nxt) == "abc123"
+
+
+def test_apply_hands_its_job_to_the_open_agent_browser(setup, capsys):
+    from openapply.cli import cmd_apply_agent, write_agent_status
+    cfg, db, *_ = setup
+    j = job()
+    db.upsert_jobs([j])
+    write_agent_status(cfg, state="ready", open=True, pid=os.getppid(), company="X", title="Y")
+    cmd_apply_agent(cfg, db, j.uid)  # would start a browser if it didn't hand over
+    assert json.loads((cfg.data_dir / "agent-next.json").read_text()) == {"uid": j.uid}
+    assert "new tab" in capsys.readouterr().out
+
+
+def test_last_apply_line_says_when_the_agent_died():
+    from openapply.report import agent_line
+    line = agent_line({"state": "running", "pid": 999999, "title": "ML Engineer", "company": "Acme"})
+    assert "stopped without finishing" in line and "agent.log" in line
+    line = agent_line({"state": "ready", "pid": os.getpid(), "open": True, "title": "T", "company": "C",
+                       "filled": 3, "left": 1})
+    assert line.endswith("Its browser is still open.")

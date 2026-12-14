@@ -93,10 +93,10 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
 
 
 AGENT_NOTICES = {
-    "started": "The apply agent is opening that job in a new browser window. It fills the form and stops before "
+    "started": "The apply agent is opening that job in its browser window. It fills the form and stops before "
                "Submit. Reload this page to see how it went.",
-    "busy": "The apply agent is already working on another application. Finish that one (close its browser "
-            "window), then press Apply again.",
+    "queued": "The agent's browser is already open, so this job opens there in a new tab as soon as the current "
+              "application is ready for you. Reload this page to see how it went.",
     "noplaywright": 'The apply agent needs Playwright. In your terminal: pip install -e ".[apply]" then '
                     "playwright install chromium, then restart the dashboard.",
     "nokey": "No model key found. Stop the dashboard, run export GEMINI_API_KEY=your-key in the same terminal, "
@@ -119,6 +119,11 @@ def agent_line(st: dict | None) -> str:
     job = f"{st.get('title', '')} at {st.get('company', '')}"
     filled, left = st.get("filled", 0), st.get("left", 0)
     msg = st.get("message") or ""
+    from .agent import pid_alive
+    alive = pid_alive(st["pid"]) if st.get("pid") else None
+    if st.get("state") == "running" and alive is False:
+        return f"Last Apply: {job} stopped without finishing. Details are in data/agent.log."
+    still_open = " Its browser is still open." if st.get("open") and alive and st.get("state") != "running" else ""
     return {
         "running": f"Last Apply: working on {job}. Its browser window is open.",
         "submitted": f"Last Apply: {job}, marked as applied after you submitted it.",
@@ -129,7 +134,7 @@ def agent_line(st: dict | None) -> str:
         "too_many_pages": f"Last Apply: {job}. Filled {filled} over many pages; the rest is yours.",
         "stopped": f"Last Apply: {job}. You stopped it.",
         "error": f"Last Apply: {job} didn't start: {msg}",
-    }.get(st.get("state"), "") + (f" ({msg})" if msg and st.get("state") not in ("error",) else "")
+    }.get(st.get("state"), "") + (f" ({msg})" if msg and st.get("state") not in ("error",) else "") + still_open
 
 
 def calls_line(data: dict) -> str:

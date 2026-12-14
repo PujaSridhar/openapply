@@ -173,6 +173,9 @@ def _filled_already(f: dict) -> bool:
     return not re.match(r"^(select|choose|please select|--|select one)", val, re.I)
 
 
+OPTIONAL_BLANK = re.compile(r"preferred (first |full )?name|nick ?name|name you go by|middle name|suffix", re.I)
+
+
 def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, str], resume_upload: Path | None
                ) -> tuple[list[Step], list[dict]]:
     """Fill what's known without a model. Returns (steps, fields still needing the model)."""
@@ -221,6 +224,8 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
                 st.action, st.value, st.source = "type", value, source
                 steps.append(st)
                 continue
+        if not st.required and OPTIONAL_BLANK.search(label):
+            continue  # an optional nickname-style field: blank is the right answer, not a gap
         ask.append(f)
     return steps, ask
 
@@ -407,8 +412,11 @@ def _snap_signature(snap: dict) -> str:
 
 def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Path | None, model: AgentModel | None,
               db, track: str, years: float = 0, location: str = "", extra_skills: dict | None = None,
-              max_pages: int = 12, log=print) -> Result:
-    """Drive one application. `page` is a BrowserPage (or a fake one in tests)."""
+              max_pages: int = 12, log=print, wants_next=None) -> Result:
+    """Drive one application. `page` is a BrowserPage (or a fake one in tests).
+
+    `wants_next` (optional) returns True when another Apply is waiting; the last "Ready for you"
+    note then lets go, so that job can open in a new tab while this one stays as it is."""
     res = Result()
     stalls = no_form = 0
     allowed_text = json.dumps(facts, ensure_ascii=False) + f" {years:g}"
@@ -469,7 +477,7 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
                 option_ref = next((o.get("ref") for o in opts if isinstance(o, dict) and o.get("text") == st.value), None)
                 ok = page.choose(st.ref, st.value, option_ref=option_ref)
             else:
-                ok = page.fill(st.ref, st.value)
+                ok = page.fill(st.ref, st.value, label=st.label)
             if not ok:
                 st.action, st.reason = "leave", "the page didn't accept the answer"
             elif worth_saving(st, job):
@@ -492,7 +500,7 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
             choice = page.pause("Ready for you. Read every answer, fill anything outlined in orange, tick the boxes "
                                 "that are yours to tick, solve any \"I'm not a robot\" check, then press Submit "
                                 "yourself. Press Hide if this note is in your way.",
-                                ["I submitted it", "Not yet"])
+                                ["I submitted it", "Not yet"], **({"interrupt": wants_next} if wants_next else {}))
             res.outcome = "submitted" if choice == "I submitted it" else "ready"
             return res
         if any(s.required for s in left):
@@ -637,6 +645,40 @@ FIELDS_JS = """() => Array.from(document.querySelectorAll('input:not([type=hidde
   .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length"""
 
 
+ALIASES = {"bangalore": "bengaluru", "bombay": "mumbai", "gurgaon": "gurugram", "madras": "chennai",
+           "calcutta": "kolkata", "nyc": "new york", "sf": "san francisco", "usa": "united states",
+           "us": "united states", "uk": "united kingdom"}
+
+
+def _words(text: str) -> list[str]:
+    out = []
+    for w in re.findall(r"[a-z0-9]+", (text or "").lower()):
+        out.append(ALIASES.get(w, w))
+    return out
+
+
+def suggestion_query(value: str) -> str:
+    """What to type into a search-as-you-type box: the first part ("Bengaluru" of "Bengaluru, India")."""
+    return (value or "").split(",")[0].strip()[:40]
+
+
+def pick_suggestion(options: list[str], value: str) -> int | None:
+    """Index of the suggestion that best matches the answer, or None. The first part (a city) must match."""
+    want = _words(value)
+    if not want or not options:
+        return None
+    head = _words(suggestion_query(value))
+    best, best_score = None, 0
+    for i, text in enumerate(options):
+        got = set(_words(text))
+        if head and not all(w in got for w in head):
+            continue
+        score = sum(1 for w in want if w in got) - 0.01 * len(got)  # fuller match, then the shorter option
+        if score > best_score:
+            best, best_score = i, score
+    return best
+
+
 class BrowserPage:
     """The few things the agent does in a real browser, through Playwright.
 
@@ -673,12 +715,53 @@ class BrowserPage:
                 out["url"] = frame.url or out["url"]
         return out
 
-    def fill(self, ref, value) -> bool:
+    AUTOCOMPLETE_JS = """e => e.getAttribute('role') === 'combobox' || e.hasAttribute('list')
+        || ['list', 'both'].includes((e.getAttribute('aria-autocomplete') || '').toLowerCase())"""
+    PLACE_LABEL = re.compile(r"locat|\bcity\b|where .*(live|based|located)", re.I)
+
+    def fill(self, ref, value, label: str = "") -> bool:
         try:
-            self._loc(ref).first.fill(value)
-            return True
+            loc = self._loc(ref).first
+            searchy = loc.evaluate(self.AUTOCOMPLETE_JS) or bool(self.PLACE_LABEL.search(label or ""))
+            if not searchy:
+                loc.fill(value)
+                return True
+            # Search-as-you-type (a location box, for example): type a little, then pick a suggestion.
+            loc.fill("")
+            loc.press_sequentially(suggestion_query(value), delay=40)
+            picked = self._pick_from_list(ref, value)
+            if picked is None:  # no suggestions showed: plain text it is
+                loc.fill(value)
+                return True
+            return picked
         except Exception:
             return False
+
+    def _visible_options(self, ref):
+        for frame in (self._frame(ref), self.page.main_frame):  # lists often render outside an iframe
+            opts = frame.locator("[role=option]:visible, [role=listbox] li:visible")
+            if opts.count():
+                return opts
+        return None
+
+    def _pick_from_list(self, ref, value, wait_ms: int = 3000):
+        """Click the suggestion that matches. None: no list showed. False: a list showed, nothing matched."""
+        opts = None
+        for _ in range(max(1, wait_ms // 250)):
+            opts = self._visible_options(ref)
+            if opts is not None:
+                break
+            self.page.wait_for_timeout(250)
+        if opts is None:
+            return None
+        self.page.wait_for_timeout(300)  # let the list finish updating to what was typed
+        texts = [t.strip() for t in opts.all_inner_texts()[:30]]
+        i = pick_suggestion(texts, value)
+        if i is None:
+            self.page.keyboard.press("Escape")
+            return False
+        opts.nth(i).click()
+        return True
 
     def upload(self, ref, path: Path) -> bool:
         try:
@@ -701,15 +784,11 @@ class BrowserPage:
             loc.click()
             self.page.wait_for_timeout(500)
             option = frame.get_by_role("option", name=value, exact=True)
-            if option.count() == 0:
-                self.page.keyboard.type(value[:40], delay=30)
-                self.page.wait_for_timeout(800)
-                option = frame.get_by_role("option").filter(has_text=value)
             if option.count() >= 1:
                 option.first.click()
                 return True
-            self.page.keyboard.press("Escape")
-            return False
+            self.page.keyboard.type(suggestion_query(value), delay=40)
+            return bool(self._pick_from_list(ref, value))
         except Exception:
             return False
 
@@ -743,21 +822,35 @@ class BrowserPage:
             pass
         wait_for_fields(self.page, 8)
 
-    def pause(self, message: str, choices: list[str]) -> str:
-        """Show a banner in the page and wait for a press. Survives page changes; closing the window stops."""
+    def pause(self, message: str, choices: list[str], interrupt=None) -> str:
+        """Show a banner in the page and wait for a press. Survives page changes; closing the tab stops.
+
+        With `interrupt`, it also returns "next" as soon as interrupt() is True (another Apply is waiting)."""
+        shown = False
         while True:
             try:
-                self.page.evaluate(BANNER_JS, [message, choices])
-                handle = self.page.wait_for_function("() => window.__openapply", timeout=0, polling=500)
+                if not shown:
+                    self.page.evaluate(BANNER_JS, [message, choices])
+                    shown = True
+                handle = self.page.wait_for_function("() => window.__openapply", timeout=2000, polling=500)
                 return handle.json_value()
             except Exception as e:
                 if self.page.is_closed():
                     return "closed"
+                if "timeout" in type(e).__name__.lower() or "timeout" in str(e).lower()[:60]:
+                    if interrupt and interrupt():
+                        return "next"
+                    try:  # a page change that didn't raise: put the note back
+                        shown = bool(self.page.evaluate("() => !!document.getElementById('openapply-banner')"))
+                    except Exception:
+                        shown = False
+                    continue
                 if "Execution context was destroyed" in str(e) or "navigation" in str(e).lower():
                     try:
                         self.page.wait_for_load_state("domcontentloaded", timeout=15000)
                     except Exception:
                         pass
+                    shown = False
                     continue  # she moved to another page (for example after signing in): show it again
                 return "closed"
 
@@ -827,7 +920,7 @@ OPENERS = [r"^apply manually$", r"^apply( now| for this job| to this job| for th
 def open_form(page, url: str, log=print) -> bool:
     """Go to the form. Returns True when a form is showing. Never presses anything on a page that has one."""
     from urllib.parse import urljoin
-    page.goto(url, wait_until="domcontentloaded")
+    page.goto(url, wait_until="domcontentloaded", timeout=45000)
     if wait_for_fields(page, 15):
         return True
     for _ in range(3):  # e.g. posting -> Apply -> Workday's "Apply Manually"
@@ -855,51 +948,149 @@ def open_form(page, url: str, log=print) -> bool:
     return count_fields(page) >= 2
 
 
-def apply_with_agent(cfg, db, job, *, track: dict, resume, answers: dict, log=print) -> Result:
+NEXT_JOB = "agent-next.json"  # a new Apply asks the open agent browser to take its job, through this file
+
+
+def pid_alive(pid) -> bool:
     try:
-        from playwright.sync_api import sync_playwright
-    except ImportError as e:  # pragma: no cover
-        raise ConfigError('The apply agent needs Playwright: pip install -e ".[apply]" && playwright install chromium') from e
+        pid = int(pid)
+        if pid <= 0:
+            return False
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def browser_lock(browser_dir: Path) -> str:
+    """Is the agent's browser profile in use? "free", "cleared" (a stale lock was removed) or "held"."""
+    lock = Path(browser_dir) / "SingletonLock"
+    if not (lock.exists() or lock.is_symlink()):
+        return "free"
+    try:
+        pid = int(os.readlink(lock).rsplit("-", 1)[-1])  # Chrome writes "<host>-<pid>"
+    except (OSError, ValueError):
+        return "held"
+    if pid_alive(pid):
+        return "held"
+    for name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):  # left behind by a crash
+        try:
+            (Path(browser_dir) / name).unlink()
+        except OSError:
+            pass
+    return "cleared"
+
+
+def take_next(path: Path) -> str | None:
+    """The job a later Apply asked for, if any (and forget the request)."""
+    try:
+        uid = json.loads(Path(path).read_text(encoding="utf-8")).get("uid")
+    except (OSError, ValueError, AttributeError):
+        return None
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+    return uid if isinstance(uid, str) and re.fullmatch(r"[0-9a-f]{4,64}", uid) else None
+
+
+class AgentBrowser:
+    """The agent's own browser window, kept between jobs: each new Apply opens in a new tab."""
+
+    def __init__(self, cfg, log=print):
+        self.dir = cfg.data_dir / "browser"
+        self.next_path = cfg.data_dir / NEXT_JOB
+        self.log = log
+        self.p = self.ctx = None
+
+    def __enter__(self):
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError as e:  # pragma: no cover
+            raise ConfigError('The apply agent needs Playwright: pip install -e ".[apply]" && '
+                              "playwright install chromium") from e
+        self.dir.mkdir(parents=True, exist_ok=True)
+        lock = browser_lock(self.dir)
+        if lock == "held":
+            raise ConfigError("The agent's browser from an earlier Apply is still running (maybe with no window "
+                              "showing). Click it in the Dock, press Cmd+Q to quit it, then press Apply again.")
+        if lock == "cleared":
+            self.log("  cleared a lock left by a browser that crashed")
+        self.log("  starting the agent's browser")
+        self.p = sync_playwright().start()
+        try:
+            # No fixed viewport, and a big window: puzzles and Verify buttons must fit on screen.
+            self.ctx = self.p.chromium.launch_persistent_context(
+                str(self.dir), headless=False, no_viewport=True,
+                args=["--start-maximized", "--window-size=1440,1000"])
+        except Exception as e:
+            self.p.stop()
+            text = str(e).lower()
+            if "executable doesn't exist" in text or "playwright install" in text:
+                raise ConfigError("The agent's browser isn't installed. In Terminal: playwright install chromium") from e
+            if any(w in text for w in ("singleton", "lock", "in use", "has been closed", "exited")):
+                raise ConfigError("The agent's browser from an earlier Apply is still running. Click it in the "
+                                  "Dock, press Cmd+Q to quit it, then press Apply again.") from e
+            raise ConfigError(f"The agent's browser didn't start: {str(e).splitlines()[0][:200]}") from e
+        self.log("  browser open")
+        return self
+
+    def new_tab(self):
+        for pg in self.ctx.pages:  # the empty tab a new window starts with
+            if not pg.is_closed() and pg.url in ("about:blank", "", "chrome://newtab/"):
+                return pg
+        return self.ctx.new_page()
+
+    def wants_next(self) -> bool:
+        return self.next_path.exists()
+
+    def wait_for_next(self) -> str | None:
+        """Keep the window open for her. Returns the next job asked for, or None once every tab is closed."""
+        while True:
+            uid = take_next(self.next_path)
+            if uid:
+                return uid
+            pages = [pg for pg in self.ctx.pages if not pg.is_closed()]
+            if not pages:
+                return None  # all tabs closed (on a Mac the app would keep running): quit it to free the profile
+            try:
+                pages[-1].wait_for_timeout(1000)  # lets the browser's events through
+            except Exception:
+                if not any(not pg.is_closed() for pg in self.ctx.pages):
+                    return None
+
+    def __exit__(self, *exc):
+        for step in (lambda: self.ctx and self.ctx.close(), lambda: self.p and self.p.stop()):
+            try:
+                step()
+            except Exception:
+                pass
+        return False
+
+
+def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answers: dict, log=print) -> Result:
+    """Open one job's form in a new tab of the agent's browser and fill it."""
     model = AgentModel(cfg, db)
     if not model.available:
         log("! No model is set up, so only fields your settings answer will be filled: " + "; ".join(model.problems))
     values = values_for(cfg.profile, answers)
     upload = track.get("resume_upload")
     url = form_url(job, cfg.sources.get("greenhouse"))
-    browser_dir = cfg.data_dir / "browser"
-    browser_dir.mkdir(parents=True, exist_ok=True)
-    with sync_playwright() as p:
-        try:
-            # No fixed viewport, and a big window: puzzles and Verify buttons must fit on screen.
-            ctx = p.chromium.launch_persistent_context(str(browser_dir), headless=False, no_viewport=True,
-                                                       args=["--start-maximized", "--window-size=1440,1000"])
-        except Exception as e:
-            if "executable doesn't exist" in str(e).lower() or "playwright install" in str(e).lower():
-                raise ConfigError("The agent's browser isn't installed. In Terminal: playwright install chromium") from e
-            if "lock" in str(e).lower() or "already in use" in str(e).lower():
-                raise ConfigError("The agent's browser is already open from an earlier Apply. Close that window "
-                                  "and press Apply again.") from e
-            raise
-        pg = ctx.pages[0] if ctx.pages else ctx.new_page()
-        log(f"Opening {url}")
-        if open_form(pg, url, log):
-            log("  form found")
-        result = run_agent(BrowserPage(pg), job, values=values, facts=answers, resume=resume, resume_upload=upload,
-                           model=model, db=db, track=track["name"],
-                           years=float(cfg.profile.get("years_experience") or 0),
-                           location=cfg.profile.get("location", ""), extra_skills=cfg.search.get("extra_skills"),
-                           max_pages=int(cfg.agent.get("max_pages") or 12), log=log)
-        if result.outcome != "submitted":
-            log("The browser stays open for you. Close it when you're done.")
-            try:
-                pg.wait_for_event("close", timeout=0)
-            except Exception:
-                pass
-        try:
-            ctx.close()
-        except Exception:
-            pass
-    return result
+    pg = browser.new_tab()
+    log(f"Opening {url}")
+    try:
+        found = open_form(pg, url, log)
+    except Exception as e:
+        log(f"  the page didn't load: {str(e).splitlines()[0][:200]}")
+        found = False
+    log("  form found" if found else "  no form showing yet")
+    return run_agent(BrowserPage(pg), job, values=values, facts=answers, resume=resume, resume_upload=upload,
+                     model=model, db=db, track=track["name"],
+                     years=float(cfg.profile.get("years_experience") or 0),
+                     location=cfg.profile.get("location", ""), extra_skills=cfg.search.get("extra_skills"),
+                     max_pages=int(cfg.agent.get("max_pages") or 12), log=log, wants_next=browser.wants_next)
 
 
 def write_log(result: Result, out_dir: Path) -> Path:
