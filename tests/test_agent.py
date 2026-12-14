@@ -458,3 +458,29 @@ def test_dashboard_says_what_the_last_apply_did(setup):
     write_agent_status(cfg, state="error", company="Intel", title="Tools Engineer",
                        message="The agent's browser isn't installed. In Terminal: playwright install chromium")
     assert "playwright install chromium" in render_html(gather(db, cfg), served=True, token="tok")
+
+
+def test_human_checks_are_never_scanned_and_the_banner_gets_out_of_the_way():
+    from openapply.agent import BANNER_JS, CAPTCHA_FRAME, BrowserPage
+
+    class Frame:
+        def __init__(self, url):
+            self.url = url
+            self.evaluated = False
+
+        def evaluate(self, js, arg=None):
+            self.evaluated = True
+            return {"fields": [{"ref": arg + "0", "type": "text", "label": "Email"}], "buttons": [], "text": ""}
+
+    class Page:
+        url = "https://boards.greenhouse.io/embed/job_app?for=x&token=1"
+
+        def __init__(self):
+            self.frames = [Frame(self.url), Frame("https://www.google.com/recaptcha/api2/bframe?k=1")]
+            self.main_frame = self.frames[0]
+
+    page = Page()
+    snap = BrowserPage(page).scan()
+    assert len(snap["fields"]) == 1 and not page.frames[1].evaluated
+    assert CAPTCHA_FRAME.search("https://challenges.cloudflare.com/turnstile/v0/x")
+    assert "top:12px" in BANNER_JS and "Hide" in BANNER_JS and "bottom:" not in BANNER_JS

@@ -222,8 +222,12 @@ Fields it filled get a green outline, and required ones it left get an orange
 one. A log of what it filled and what it left, with the reason, is saved as
 `agent-log.json` in the job's kit folder.
 
+If the site shows an "I'm not a robot" check, that's yours to solve too. The
+agent's note sits in the top corner, has a **Hide** button, and hides itself
+while a puzzle is open, so it never covers the puzzle or its Verify button.
+
 **What it never does, whatever the model says:** press Submit (or Apply,
-Send, Finish, Confirm); sign in, create an account or type a password (it
+Send, Finish, Confirm); solve human checks (captchas); sign in, create an account or type a password (it
 pauses and you do it); tick or untick a checkbox (terms, consent,
 declarations, job alerts); answer gender, race, ethnicity, disability,
 veteran, age, criminal-history, signature or ID questions. Those fields are

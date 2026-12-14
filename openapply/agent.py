@@ -490,7 +490,8 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
         nxt = advance_button(snap.get("buttons") or [])
         if nxt is None:
             choice = page.pause("Ready for you. Read every answer, fill anything outlined in orange, tick the boxes "
-                                "that are yours to tick, then press Submit yourself. OpenApply won't press it.",
+                                "that are yours to tick, solve any \"I'm not a robot\" check, then press Submit "
+                                "yourself. Press Hide if this note is in your way.",
                                 ["I submitted it", "Not yet"])
             res.outcome = "submitted" if choice == "I submitted it" else "ready"
             return res
@@ -582,27 +583,50 @@ SCAN_JS = r"""
 }
 """
 
+# Human checks ("I'm not a robot" puzzles) are yours to solve; the agent never touches them.
+CAPTCHA_FRAME = re.compile(r"recaptcha|hcaptcha|challenges\.cloudflare|turnstile|arkoselabs|funcaptcha|"
+                           r"captcha-delivery|geo\.captcha", re.I)
+
+# A small banner at the top right. It can be folded into a pill, and it hides itself while a
+# human-check puzzle is open, so it never covers the puzzle or its Verify button.
 BANNER_JS = r"""
 ([msg, choices]) => {
   window.__openapply = null;
-  let host = document.getElementById('openapply-banner');
-  if (host) host.remove();
-  host = document.createElement('div');
+  const old = document.getElementById('openapply-banner');
+  if (old) { clearInterval(old.__timer); old.remove(); }
+  const host = document.createElement('div');
   host.id = 'openapply-banner';
-  host.style.cssText = 'position:fixed;left:16px;right:16px;bottom:16px;z-index:2147483647;';
+  host.style.cssText = 'position:fixed;top:12px;right:12px;max-width:min(440px,calc(100vw - 24px));z-index:2147483646;';
   const root = host.attachShadow({mode: 'open'});
   const box = document.createElement('div');
-  box.style.cssText = 'font:15px/1.45 -apple-system,Segoe UI,sans-serif;background:#1d1d1b;color:#fff;padding:14px 16px;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.3);display:flex;gap:12px;align-items:center;flex-wrap:wrap';
-  const p = document.createElement('div'); p.style.flex = '1 1 300px';
+  box.style.cssText = 'font:14px/1.4 -apple-system,Segoe UI,sans-serif;background:#1d1d1b;color:#fff;padding:12px 14px;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,.3);display:flex;gap:8px;align-items:center;flex-wrap:wrap';
+  const p = document.createElement('div'); p.style.flex = '1 1 100%';
   p.textContent = 'OpenApply: ' + msg; box.appendChild(p);
+  const btn = (text, primary) => { const b = document.createElement('button'); b.textContent = text;
+    b.style.cssText = 'font:inherit;font-weight:600;border:0;border-radius:8px;padding:6px 12px;cursor:pointer;' +
+      (primary ? 'background:#8aa2ff;color:#111' : 'background:#3a3a37;color:#fff'); return b; };
   for (const c of choices) {
-    const b = document.createElement('button'); b.textContent = c;
-    b.style.cssText = 'font:inherit;font-weight:600;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;background:#8aa2ff;color:#111';
-    b.onclick = () => { window.__openapply = c; host.remove(); };
+    const b = btn(c, true);
+    b.onclick = () => { window.__openapply = c; clearInterval(host.__timer); host.remove(); };
     box.appendChild(b);
   }
-  root.appendChild(box);
+  const pill = btn('OpenApply', true);
+  pill.style.display = 'none';
+  const fold = btn('Hide', false);
+  fold.onclick = () => { box.style.display = 'none'; pill.style.display = 'block'; };
+  pill.onclick = () => { box.style.display = 'flex'; pill.style.display = 'none'; };
+  box.appendChild(fold);
+  root.appendChild(box); root.appendChild(pill);
   document.documentElement.appendChild(host);
+  const puzzle = /recaptcha|hcaptcha|challenges\.cloudflare|turnstile|arkoselabs|funcaptcha|captcha/i;
+  host.__timer = setInterval(() => {
+    const open = Array.from(document.querySelectorAll('iframe')).some(f => {
+      if (!puzzle.test(f.src || '') && !puzzle.test(f.title || '')) return false;
+      const r = f.getBoundingClientRect();
+      return r.width > 150 && r.height > 150;  // the puzzle itself, not the small checkbox
+    });
+    host.style.display = open ? 'none' : 'block';
+  }, 500);
 }
 """
 
@@ -635,6 +659,8 @@ class BrowserPage:
         self.frames = {}
         for i, frame in enumerate(self.page.frames):
             prefix = f"f{i}"
+            if CAPTCHA_FRAME.search(frame.url or ""):
+                continue  # human checks are yours; never read or touched
             try:
                 snap = frame.evaluate(SCAN_JS, prefix + "-")
             except Exception:
@@ -699,6 +725,8 @@ class BrowserPage:
         if is_forbidden_button(text):  # the last guard: these are never pressed
             raise RuntimeError(f"refusing to press '{text}'")
         for frame in self.page.frames:
+            if CAPTCHA_FRAME.search(frame.url or ""):
+                continue
             try:
                 btn = frame.get_by_role("button", name=text, exact=True)
                 if btn.count():
@@ -737,6 +765,8 @@ class BrowserPage:
 def count_fields(page) -> int:
     n = 0
     for frame in page.frames:
+        if CAPTCHA_FRAME.search(frame.url or ""):
+            continue
         try:
             n += frame.evaluate(FIELDS_JS)
         except Exception:
@@ -840,7 +870,9 @@ def apply_with_agent(cfg, db, job, *, track: dict, resume, answers: dict, log=pr
     browser_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as p:
         try:
-            ctx = p.chromium.launch_persistent_context(str(browser_dir), headless=False, viewport=None)
+            # No fixed viewport, and a big window: puzzles and Verify buttons must fit on screen.
+            ctx = p.chromium.launch_persistent_context(str(browser_dir), headless=False, no_viewport=True,
+                                                       args=["--start-maximized", "--window-size=1440,1000"])
         except Exception as e:
             if "executable doesn't exist" in str(e).lower() or "playwright install" in str(e).lower():
                 raise ConfigError("The agent's browser isn't installed. In Terminal: playwright install chromium") from e
