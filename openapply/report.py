@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .db import STATUSES
+from .filters import hours_old
 
 
 def _e(x) -> str:
@@ -19,16 +20,41 @@ def short_id(uid: str, dedupe_key: str) -> str:
     return dedupe_key[:7]
 
 
-def gather(db, cfg, limit: int = 60) -> dict:
+AGE_PICKS = ((None, "Any time"), (1, "Past 24 hours"), (3, "Past 3 days"), (7, "Past week"),
+             (14, "Past 2 weeks"), (30, "Past month"))
+
+
+def age_label(posted_at: str, now: datetime | None = None) -> str:
+    h = hours_old(posted_at, now)
+    if h is None:
+        return ""
+    if h < 24:
+        return "posted today" if h >= 1 else "posted in the last hour"
+    d = int(h // 24)
+    return f"posted {d} day{'s' if d != 1 else ''} ago"
+
+
+def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
     min_score = int(cfg.search.get("min_score") or 50)
     follow_days = int(cfg.tracker.get("follow_up_after_days") or 10)
     now = datetime.now(timezone.utc)
 
-    matches = db.conn.execute(
-        """SELECT j.*, s.total, s.reasons, s.concerns, s.method, a.status FROM jobs j
+    rows = db.conn.execute(
+        """SELECT j.*, s.total, s.reasons, s.concerns, s.method, s.track, a.status FROM jobs j
            JOIN scores s ON s.uid=j.uid JOIN applications a ON a.uid=j.uid
            WHERE j.active=1 AND s.passed=1 AND s.total>=? AND a.status IN ('new','shortlisted','kit_ready')
-           ORDER BY s.total DESC, j.posted_at DESC LIMIT ?""", (min_score, limit)).fetchall()
+           ORDER BY s.total DESC, j.posted_at DESC""", (min_score,)).fetchall()
+    undated = 0
+    if age_days:
+        kept = []
+        for r in rows:
+            h = hours_old(r["posted_at"] or "", now)
+            if h is None:
+                undated += 1
+            elif h <= age_days * 24:
+                kept.append(r)
+        rows = kept
+    matches = rows[:limit]
 
     since = (now - timedelta(days=14)).isoformat()
     needs = db.conn.execute(
@@ -60,7 +86,8 @@ def gather(db, cfg, limit: int = 60) -> dict:
             blockers[key] += 1
     return {"matches": matches, "needs": needs, "pipeline": pipeline, "apps": apps, "follow": follow,
             "applied_total": applied_total, "responded": responded, "blockers": blockers.most_common(8),
-            "min_score": min_score, "generated": now}
+            "min_score": min_score, "generated": now, "age_days": age_days, "undated": undated,
+            "show_track": len(cfg.tracks()) > 1}
 
 
 CSS = """
@@ -80,7 +107,8 @@ td,th{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;font-
 """
 
 
-NAV_CSS = "nav{display:flex;gap:14px;margin-bottom:18px}nav a{color:var(--accent);text-decoration:none}nav a.on{font-weight:600;color:var(--fg)}"
+NAV_CSS = ("nav{display:flex;gap:14px;margin-bottom:18px;flex-wrap:wrap}nav a{color:var(--accent);text-decoration:none}"
+           "nav a.on{font-weight:600;color:var(--fg)}nav.ages{font-size:14px;margin:0 0 10px}")
 
 
 def render_html(data: dict, served: bool = False) -> str:
@@ -112,6 +140,17 @@ def render_html(data: dict, served: bool = False) -> str:
         out.append("<p class='muted'>Nothing waiting on you.</p>")
 
     out.append(f"<h2>Best new matches <span class='muted'>(score {data['min_score']}+)</span></h2>")
+    if served:
+        picks = []
+        for days, label in AGE_PICKS:
+            href = "/" if days is None else f"/?age={days}"
+            on = (data.get("age_days") or None) == days
+            picks.append(f"<a href='{href}' class='{'on' if on else ''}'>{label}</a>")
+        out.append("<nav class='ages'>" + "".join(picks) + "</nav>")
+        if data.get("undated"):
+            n = data["undated"]
+            out.append(f"<p class='muted'>{n} match{'es' if n != 1 else ''} hidden because the board gives no "
+                       "posting date. Choose Any time to see them.</p>")
     if not data["matches"]:
         out.append("<p class='muted'>No new matches. Run <code>openapply run</code> or widen your search on the Filters page.</p>")
     for r in data["matches"]:
@@ -123,7 +162,10 @@ def render_html(data: dict, served: bool = False) -> str:
         out.append(f"<div class='job'><span class='score {cls}'>{total}</span>"
                    f"<h3><a href='{_e(r['url'])}' target='_blank' rel='noopener'>{_e(r['title'])}</a></h3>"
                    f"<div class='muted'>{_e(r['company'])} · {_e(locs)}"
-                   f"{' · ' + _e(r['salary']) if r['salary'] else ''} · <code>{_e(r['dedupe_key'][:7])}</code>"
+                   f"{' · ' + _e(r['salary']) if r['salary'] else ''}"
+                   f"{' · ' + _e(age_label(r['posted_at'] or '')) if age_label(r['posted_at'] or '') else ''}"
+                   f"{' · resume: ' + _e(r['track']) if data.get('show_track') and r['track'] else ''}"
+                   f" · <code>{_e(r['dedupe_key'][:7])}</code>"
                    f"{' · ' + _e(r['status']) if r['status'] != 'new' else ''}</div><ul>")
         out += [f"<li>{_e(x)}</li>" for x in reasons[:4]]
         out += [f"<li class='c'>{_e(x)}</li>" for x in concerns[:3]]

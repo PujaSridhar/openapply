@@ -46,7 +46,11 @@ DEFAULTS: dict[str, Any] = {
         "ashby": [],
         "smartrecruiters": [],
         "workday": [],
+        "sites": [],
     },
+    # Resume tracks: one per resume, each with the roles it targets. Empty = one track
+    # made from profile.resume_file and search.titles_include.
+    "tracks": [],
     "llm": {
         "provider": "none",
         "model": "",
@@ -135,6 +139,49 @@ class Config:
         p = Path(self.profile["resume_file"])
         return p if p.is_absolute() else self.root / p
 
+    def _path(self, value) -> Path | None:
+        if not value:
+            return None
+        p = Path(value)
+        return p if p.is_absolute() else self.root / p
+
+    def tracks(self) -> list[dict[str, Any]]:
+        """Each resume and the roles it's for. Always at least one.
+
+        A track with no titles of its own uses search.titles_include. A track with no
+        upload file uses its resume file when that's a PDF, else profile.resume_upload.
+        """
+        default_upload = self._path(self.profile.get("resume_upload"))
+        raw = self.data.get("tracks") or []
+        if not raw:
+            raw = [{"name": "Main", "resume_file": self.profile["resume_file"]}]
+        out = []
+        for t in raw:
+            resume = self._path(t.get("resume_file") or self.profile["resume_file"])
+            upload = self._path(t.get("resume_upload"))
+            if upload is None:
+                upload = resume if resume.suffix.lower() == ".pdf" else default_upload
+            out.append({
+                "name": str(t.get("name") or "Main"),
+                "resume_file": resume,
+                "resume_upload": upload,
+                "titles": list(t.get("titles") or []) or list(self.search.get("titles_include") or []),
+            })
+        return out
+
+    def track(self, name: str | None) -> dict[str, Any]:
+        tracks = self.tracks()
+        return next((t for t in tracks if t["name"] == name), tracks[0])
+
+    def all_titles(self) -> list[str]:
+        """Every title any track looks for (what the finder keeps)."""
+        seen, out = set(), []
+        for t in [*(self.search.get("titles_include") or []), *[x for tr in self.tracks() for x in tr["titles"]]]:
+            if t.lower() not in seen:
+                seen.add(t.lower())
+                out.append(t)
+        return out
+
     def llm_settings(self) -> dict[str, Any] | None:
         """Resolved LLM settings, or None when no model is configured."""
         llm = self.llm
@@ -179,9 +226,21 @@ class Config:
         for i, loc in enumerate(s["locations"]):
             if not isinstance(loc, dict) or "country" not in loc:
                 raise ConfigError(f"search.locations[{i}] needs a 'country' key")
-        for name in ("greenhouse", "lever", "ashby", "smartrecruiters", "workday"):
+        for name in ("greenhouse", "lever", "ashby", "smartrecruiters", "workday", "sites"):
             if not isinstance(self.sources.get(name) or [], list):
                 raise ConfigError(f"sources.{name} must be a list")
+        tracks = self.data.get("tracks") or []
+        if not isinstance(tracks, list):
+            raise ConfigError("tracks must be a list")
+        names = set()
+        for i, t in enumerate(tracks):
+            if not isinstance(t, dict) or not t.get("name"):
+                raise ConfigError(f"tracks[{i}] needs a 'name'")
+            if str(t["name"]).lower() in names:
+                raise ConfigError(f"Two resume tracks are called '{t['name']}'")
+            names.add(str(t["name"]).lower())
+            if not isinstance(t.get("titles") or [], list):
+                raise ConfigError(f"tracks[{i}].titles must be a list")
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:

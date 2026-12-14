@@ -2,8 +2,8 @@
 
 `openapply dashboard` starts it on http://127.0.0.1:8765. It only listens on your own
 machine, and every save needs a token that only this page knows, so other websites
-can't change your settings. Saving rewrites just the `search` and `sources` sections
-of your config.yaml and keeps the old file as config.yaml.bak.
+can't change your settings. Saving rewrites just the `search`, `sources` and `tracks`
+sections of your config.yaml and keeps the old file as config.yaml.bak.
 """
 
 from __future__ import annotations
@@ -24,6 +24,9 @@ import yaml
 from .config import Config, ConfigError
 from .filters import COUNTRY_ALIASES
 from .report import CSS, gather, render_html
+from .sources.sites import LABELS as SITE_LABELS
+from .sources.sites import NOT_SUPPORTED as SITES_NOT_SUPPORTED
+from .sources.sites import SITES
 from .sources.url import detect
 
 BOARD_SOURCES = ("greenhouse", "lever", "ashby", "smartrecruiters")
@@ -33,7 +36,7 @@ BOARD_SOURCES = ("greenhouse", "lever", "ashby", "smartrecruiters")
 STARTER_BOARDS: dict[str, list] = {
     "greenhouse": ["stripe", "airbnb", "databricks", "figma", "discord", "cloudflare", "gitlab", "coinbase",
                    "dropbox", "reddit", "robinhood", "instacart"],
-    "lever": ["plaid", "spotify", "palantir"],
+    "lever": ["spotify", "palantir"],
     "ashby": ["notion", "ramp", "linear", "openai"],
     "smartrecruiters": ["Visa", "ServiceNow"],
     "workday": [],
@@ -45,7 +48,8 @@ form h2{margin:0 0 4px}label{display:block;font-weight:500;margin:12px 0 4px}.hi
 textarea,input[type=text],input[type=number],select{width:100%;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg)}
 textarea{min-height:84px}input[type=number]{max-width:140px}.check{display:flex;gap:8px;align-items:center;font-weight:400;margin:8px 0}
 .check input{width:auto}.row{display:grid;grid-template-columns:1.1fr 1.6fr .7fr .7fr 1fr;gap:8px;align-items:end;margin:8px 0}
-.row label{margin:0;font-size:13px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.row label{margin:0;font-size:13px}.row.trk{grid-template-columns:.8fr 1.4fr 1.2fr 2fr}
+.sites{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:0 12px}.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 button{font:inherit;font-weight:600;padding:9px 18px;border-radius:8px;border:0;background:var(--accent);color:#fff;cursor:pointer}
 nav{display:flex;gap:14px;margin-bottom:18px}nav a{color:var(--accent);text-decoration:none}nav a.on{font-weight:600;color:var(--fg)}
 .msg{border-left:3px solid var(--good);padding:8px 12px;background:var(--card);margin:12px 0}.msg.bad{border-color:var(--bad)}
@@ -109,7 +113,8 @@ def parse_form(form: dict[str, list[str]], raw: dict[str, Any]) -> tuple[dict[st
     search["exclude_companies"] = split_list(one("exclude_companies"))
     search["must_have_skills"] = split_list(one("must_have_skills"))
     search["max_years_required"] = _int_or_none(one("max_years_required"), 0, 50)
-    search["max_age_days"] = _int_or_none(one("max_age_days"), 1, 3650)
+    age = one("max_age_days")
+    search["max_age_days"] = _int_or_none(one("max_age_custom") if age == "custom" else age, 1, 3650)
     search["min_score"] = _int_or_none(one("min_score"), 0, 100) or 0
     search["block_citizenship_required"] = one("block_citizenship_required") == "on"
 
@@ -143,6 +148,10 @@ def parse_form(form: dict[str, list[str]], raw: dict[str, Any]) -> tuple[dict[st
         entry["name"] = names.get((entry["host"], entry["site"])) or entry["tenant"].capitalize()
         workday.append(entry)
     sources["workday"] = workday
+    custom_sites = [e for e in old_sources.get("sites") or [] if isinstance(e, dict)]
+    picked = [name for name in SITES if one(f"site_{name}") == "on"] + custom_sites
+    if picked or "sites" in old_sources:
+        sources["sites"] = picked
 
     for link in split_list(one("add_links")):
         found = detect(link if "://" in link else "https://" + link)
@@ -168,7 +177,53 @@ def parse_form(form: dict[str, list[str]], raw: dict[str, Any]) -> tuple[dict[st
     new = dict(raw)
     new["search"] = search
     new["sources"] = sources
+    tracks, track_notes = _parse_tracks(form, raw)
+    notes += track_notes
+    if tracks is not None:
+        new["tracks"] = tracks
     return new, notes
+
+
+def _parse_tracks(form, raw) -> tuple[list | None, list[str]]:
+    """Resume rows -> the tracks list, or None to leave the file without one."""
+    def one(name):
+        return (form.get(name) or [""])[0].strip()
+
+    profile = raw.get("profile") or {}
+    old = {str(t.get("name")): t for t in raw.get("tracks") or [] if isinstance(t, dict)}
+    tracks, notes, seen = [], [], set()
+    indexes = sorted({int(m.group(1)) for k in form if (m := re.match(r"trk_name_(\d+)$", k))})
+    for i in indexes:
+        name, file, upload = one(f"trk_name_{i}"), one(f"trk_file_{i}"), one(f"trk_upload_{i}")
+        titles = split_list(one(f"trk_titles_{i}"))
+        if not (name or file or upload or titles):
+            continue
+        if not name:
+            raise ConfigError("Every resume needs a short name, like 'ML' or 'Backend'")
+        if name.lower() in seen:
+            raise ConfigError(f"Two resumes are called '{name}'")
+        seen.add(name.lower())
+        if not file:
+            raise ConfigError(f"Resume '{name}' needs a file, like profile/{re.sub(r'[^a-z0-9]+', '_', name.lower())}.pdf")
+        t = dict(old.get(name) or {})
+        t.update({"name": name, "resume_file": file})
+        if upload:
+            t["resume_upload"] = upload
+        else:
+            t.pop("resume_upload", None)
+        if titles:
+            t["titles"] = titles
+        else:
+            t.pop("titles", None)
+        tracks.append(t)
+    # One row that just repeats the main resume, in a file that had no tracks: leave the file as it was.
+    if "tracks" not in raw and len(tracks) == 1 and set(tracks[0]) <= {"name", "resume_file", "resume_upload"} \
+            and tracks[0]["resume_file"] == profile.get("resume_file", "profile/resume.md") \
+            and tracks[0].get("resume_upload") in (None, profile.get("resume_upload")):
+        return None, notes
+    if not tracks and "tracks" not in raw:
+        return None, notes
+    return tracks, notes
 
 
 # ---- writing the file -----------------------------------------------------------------------
@@ -191,7 +246,9 @@ def save_config(path: Path, new: dict[str, Any]) -> Path:
     text = path.read_text(encoding="utf-8")
     backup = path.with_name(path.name + ".bak")
     shutil.copyfile(path, backup)
-    for key in ("search", "sources"):
+    for key in ("search", "sources", "tracks"):
+        if key not in new:
+            continue
         dumped = yaml.safe_dump({key: new[key]}, sort_keys=False, allow_unicode=True, width=1000)
         span = _section_span(text, key)
         if span:
@@ -271,8 +328,18 @@ def render_settings(raw: dict[str, Any], token: str, notes: list[str] | None = N
     out.append("<section><h2>Limits</h2><div class='cols'><div>")
     out.append(num("max_years_required", "Most years of experience a role can ask for", "(empty = no limit)",
                    s.get("max_years_required")))
-    out.append(num("max_age_days", "Skip postings older than this many days", "(empty = no limit)",
-                   s.get("max_age_days")))
+    age = s.get("max_age_days")
+    picks = [("1", "Past 24 hours"), ("3", "Past 3 days"), ("7", "Past week"), ("14", "Past 2 weeks"),
+             ("30", "Past month"), ("60", "Past 2 months"), ("", "Any time")]
+    current = "" if age in (None, "") else str(age)
+    known = current in {v for v, _ in picks}
+    opts = "".join(f"<option value='{v}' {'selected' if v == current else ''}>{t}</option>" for v, t in picks)
+    opts += f"<option value='custom' {'selected' if not known else ''}>Other (days)</option>"
+    out.append("<label for='max_age_days'>Only postings from <span class='hint'>Uses the date each board gives. "
+               "Boards with no date are kept.</span></label>"
+               f"<select id='max_age_days' name='max_age_days'>{opts}</select>"
+               f"<input type='number' name='max_age_custom' placeholder='days' value='{_e('' if known else current)}' "
+               "style='margin-top:6px'>")
     out.append("</div><div>")
     out.append(num("min_score", "Lowest match score to show", "(0 to 100)", s.get("min_score")))
     out.append(check("block_citizenship_required", "Skip roles that need citizenship or a security clearance",
@@ -284,6 +351,7 @@ def render_settings(raw: dict[str, Any], token: str, notes: list[str] | None = N
                     _lines(s.get("must_have_skills"))))
     out.append("</div></div></section>")
 
+    out.append(_tracks_section(raw))
     out.append("<section><h2>Job boards to watch</h2>")
     out.append(area("add_links", "Add companies by careers-page link",
                     "Paste links, one per line, like https://jobs.lever.co/company. OpenApply works out the board.",
@@ -295,9 +363,44 @@ def render_settings(raw: dict[str, Any], token: str, notes: list[str] | None = N
                                   "Board names, one per line.", _lines(src.get(name))) + "</div>")
     out.append("<div>" + area("src_workday", "Workday", "Careers links, one per line.",
                               _lines(_workday_url(w) for w in src.get("workday") or [] if isinstance(w, dict)))
-               + "</div></div><div class='hint'>Run <code>openapply check-sources</code> to test them.</div></section>")
+               + "</div></div><div class='hint'>Run <code>openapply check-sources</code> to test them. "
+               "A board that keeps failing has probably moved; delete its line here.</div></section>")
+    chosen = {str(x).lower() for x in src.get("sites") or [] if not isinstance(x, dict)}
+    out.append("<section><h2>Company career sites</h2><div class='hint'>Big companies that run their own "
+               "careers site. OpenApply reads each one gently, the way its search page does, with no sign-in. "
+               "Applying still happens on the company's site, in your own account.</div><div class='sites'>")
+    for name in SITES:
+        out.append(check(f"site_{name}", _e(SITE_LABELS.get(name, name)), name in chosen))
+    out.append("</div><div class='hint'>Not available: " + "; ".join(
+        f"{_e(n.capitalize())} ({_e(why)})" for n, why in SITES_NOT_SUPPORTED.items()) + ".</div></section>")
     out.append("<button type='submit'>Save filters</button></form>")
     return _page("OpenApply filters", "".join(out), "filters")
+
+
+def _tracks_section(raw: dict[str, Any]) -> str:
+    profile = raw.get("profile") or {}
+    tracks = [t for t in raw.get("tracks") or [] if isinstance(t, dict)]
+    if not tracks:  # show the main resume as the first row
+        tracks = [{"name": "Main", "resume_file": profile.get("resume_file", "profile/resume.md"),
+                   "resume_upload": profile.get("resume_upload", "")}]
+    rows = tracks + [{}, {}]
+    out = ["<section><h2>Resumes</h2><div class='hint'>Have different resumes for different roles? Add one row "
+           "each. A job is scored with every resume whose roles fit its title, and the best one is used for the "
+           "kit and the upload. Put the files in your profile folder. Leave roles empty to use the job titles above."
+           "</div>"]
+    for i, t in enumerate(rows):
+        out.append(
+            f"<div class='row trk'><div><label>Name</label><input type='text' name='trk_name_{i}' "
+            f"value='{_e(t.get('name'))}' placeholder='e.g. Backend'></div>"
+            f"<div><label>Resume for matching <span class='hint'>(.md or .pdf)</span></label><input type='text' "
+            f"name='trk_file_{i}' value='{_e(t.get('resume_file'))}' placeholder='profile/backend.pdf'></div>"
+            f"<div><label>PDF to upload <span class='hint'>(if different)</span></label><input type='text' "
+            f"name='trk_upload_{i}' value='{_e(t.get('resume_upload'))}'></div>"
+            f"<div><label>Roles <span class='hint'>(comma-separated)</span></label><input type='text' "
+            f"name='trk_titles_{i}' value='{_e(', '.join(t.get('titles') or []))}' "
+            f"placeholder='software engineer, backend engineer'></div></div>")
+    out.append("<div class='hint'>Save to get more empty rows. To stop using a resume, clear its row.</div></section>")
+    return "".join(out)
 
 
 # ---- server -----------------------------------------------------------------------------------
@@ -343,7 +446,12 @@ def make_handler(config_path: Path, token: str):
                 from .db import DB
                 cfg = Config(self._raw(), config_path)
                 db = DB(cfg.db_path)
-                body = render_html(gather(db, cfg), served=True)
+                age = _int_or_none((parse_qs(url.query).get("age") or [""])[0], 1, 365) \
+                    if (parse_qs(url.query).get("age") or [""])[0].isdigit() else None
+                try:
+                    body = render_html(gather(db, cfg, age_days=age), served=True)
+                finally:
+                    db.close()
                 return self._send(200, body)
             return self._send(404, "Not found", "text/plain")
 
@@ -364,6 +472,11 @@ def make_handler(config_path: Path, token: str):
             try:
                 new, notes = parse_form(form, raw)
                 save_config(config_path, new)
+                for t in new.get("tracks") or []:
+                    f = Path(t["resume_file"])
+                    if not (f if f.is_absolute() else config_path.parent / f).exists():
+                        notes.append(f"Saved, but {t['resume_file']} isn't in your folder yet. "
+                                     "Add it before your next run.")
             except ConfigError as e:
                 return self._send(400, render_settings(raw, token, error=str(e)))
             if notes:

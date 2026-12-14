@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS scores (
     total INTEGER, passed INTEGER,
     reasons TEXT, concerns TEXT, blockers TEXT,
     matched TEXT, missing TEXT, method TEXT,
-    resume_hash TEXT, scored_at TEXT
+    resume_hash TEXT, scored_at TEXT, track TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS applications (
@@ -86,6 +86,9 @@ class DB:
         self.conn = sqlite3.connect(str(self.path))
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(scores)").fetchall()}
+        if "track" not in cols:  # databases made before resume tracks
+            self.conn.execute("ALTER TABLE scores ADD COLUMN track TEXT DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -165,10 +168,10 @@ class DB:
     def save_score(self, uid: str, score: Score, resume_hash: str) -> None:
         self.conn.execute(
             """INSERT OR REPLACE INTO scores (uid, total, passed, reasons, concerns, blockers, matched, missing,
-               method, resume_hash, scored_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+               method, resume_hash, scored_at, track) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (uid, score.total, int(score.passed_filters), json.dumps(score.reasons), json.dumps(score.concerns),
              json.dumps(score.blockers), json.dumps(score.matched_skills), json.dumps(score.missing_skills),
-             score.method, resume_hash, now_iso()),
+             score.method, resume_hash, now_iso(), score.track),
         )
         self.conn.commit()
 
@@ -179,7 +182,7 @@ class DB:
         return Score(total=r["total"], passed_filters=bool(r["passed"]), reasons=json.loads(r["reasons"]),
                      concerns=json.loads(r["concerns"]), blockers=json.loads(r["blockers"]),
                      matched_skills=json.loads(r["matched"]), missing_skills=json.loads(r["missing"]),
-                     method=r["method"])
+                     method=r["method"], track=r["track"] or "")
 
     def scored_hash(self, uid: str) -> str | None:
         r = self.conn.execute("SELECT resume_hash, method FROM scores WHERE uid=?", (uid,)).fetchone()

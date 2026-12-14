@@ -16,7 +16,7 @@ from datetime import datetime
 
 from .filters import _days_old, apply_filters
 from .llm import LLM, LLMError
-from .models import Job, Score
+from .models import Job, Score, norm
 from .resume import Resume
 from .skills import extract_skills, skill_weights
 
@@ -59,7 +59,7 @@ def heuristic_score(job: Job, resume: Resume, search: dict, years_experience: fl
         level_pts = 15
         reasons.append("Open to new grads / early-career")
     elif f.years_required is None:
-        level_pts = 9
+        level_pts = 5 if f.senior_hint else 9
     elif f.years_required <= max(1, years_experience + 1):
         level_pts = 13
         reasons.append(f"Asks for {f.years_required}+ years, which fits")
@@ -78,9 +78,12 @@ def heuristic_score(job: Job, resume: Resume, search: dict, years_experience: fl
         reasons.append(f"{loc.label}")
     elif loc.unknown:
         loc_pts = 4
-    else:
+    elif loc.relocating:
         loc_pts = 6
         reasons.append(f"In {loc.label} (would mean relocating)")
+    else:
+        loc_pts = 8
+        reasons.append(f"In {loc.label}")
 
     # 5. freshness (0-5)
     age = _days_old(job.posted_at, now)
@@ -121,30 +124,63 @@ def llm_review(job: Job, resume: Resume, base: Score, llm: LLM, profile_note: st
                  method="llm")
 
 
-def settings_key(resume_hash: str, search: dict, years: float) -> str:
-    """One short key for "this resume with these filters"."""
-    blob = json.dumps({"search": search, "years": years}, sort_keys=True, default=str)
+# Bump when scoring or filter rules change, so everyone's saved scores are worked out again.
+SCORING_VERSION = 2
+
+
+def settings_key(resume_hash: str, search: dict, years: float, tracks: list | None = None) -> str:
+    """One short key for "these resumes with these filters and these scoring rules"."""
+    blob = json.dumps({"v": SCORING_VERSION, "search": search, "years": years, "tracks": tracks or []},
+                      sort_keys=True, default=str)
     return f"{resume_hash[:16]}-{hashlib.sha1(blob.encode()).hexdigest()[:12]}"
 
 
-def score_all(db, cfg, resume: Resume, llm: LLM | None = None, rescore: bool = False, log=print) -> dict:
+def title_fits(title: str, titles: list[str]) -> bool:
+    t = norm(title)
+    return any(norm(x) and norm(x) in t for x in titles or [])
+
+
+def tracks_for(job: Job, tracks: list) -> list:
+    """The (track, resume) pairs whose roles fit this job's title. Falls back to the first."""
+    fit = [(t, r) for t, r in tracks if title_fits(job.title, t["titles"])]
+    return fit or tracks[:1]
+
+
+def best_score(job: Job, tracks: list, search: dict, years: float, extra: dict | None = None,
+               now: datetime | None = None) -> tuple[Score, dict, Resume]:
+    """Score the job with every resume whose roles fit it and keep the best."""
+    best = None
+    for track, resume in tracks_for(job, tracks):
+        sc = heuristic_score(job, resume, {**search, "titles_include": track["titles"]}, years, extra, now)
+        sc.track = track["name"]
+        if best is None or (sc.passed_filters, sc.total) > (best[0].passed_filters, best[0].total):
+            best = (sc, track, resume)
+    return best
+
+
+def score_all(db, cfg, resumes, llm: LLM | None = None, rescore: bool = False, log=print) -> dict:
+    """Score every active job. `resumes` is a list of (track, Resume) pairs, or one Resume."""
+    if isinstance(resumes, Resume):
+        resumes = [({"name": "Main", "titles": list(cfg.search.get("titles_include") or [])}, resumes)]
     search = cfg.search
     years = float(cfg.profile.get("years_experience") or 0)
     extra = search.get("extra_skills") or {}
     min_score = int(search.get("min_score") or 50)
     stats = {"scored": 0, "passed": 0, "llm": 0, "skipped_unchanged": 0}
     note = f"{years:g} years of experience. Located in {cfg.profile.get('location', '')}."
-    # Scores depend on the resume and on the filters, so a change to either rescores.
-    key = settings_key(resume.hash, search, years)
+    # Scores depend on the resumes, the filters and the rules, so a change to any rescores.
+    combined = hashlib.sha1("".join(r.hash for _, r in resumes).encode()).hexdigest()
+    key = settings_key(combined, search, years, [[t["name"], r.hash, t["titles"]] for t, r in resumes])
     for job in db.jobs():
         method_tag = "llm" if llm else "heuristic"
         if not rescore and db.scored_hash(job.uid) in (f"{key}:{method_tag}", f"{key}:llm"):
             stats["skipped_unchanged"] += 1
             continue
-        score = heuristic_score(job, resume, search, years, extra)
+        score, track, resume = best_score(job, resumes, search, years, extra)
         if llm and score.passed_filters and score.total >= min_score - 10 and llm.calls_left > 0:
             try:
                 score = llm_review(job, resume, score, llm, note)
+                score.track = track["name"]
                 stats["llm"] += 1
             except LLMError as e:
                 log(f"  model review skipped for {job.company} / {job.title}: {e}")

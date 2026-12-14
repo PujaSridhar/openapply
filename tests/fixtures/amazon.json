@@ -1,0 +1,8 @@
+{"hits": 2, "jobs": [
+ {"id_icims": "2901234", "title": "Applied Scientist I, Alexa AI", "company_name": "Amazon Development Centre (India) Private Limited",
+  "normalized_location": "Bengaluru, Karnataka, IND", "posted_date": "December 10, 2026", "job_path": "/en/jobs/2901234/applied-scientist-i-alexa-ai",
+  "url_next_step": "https://account.amazon.jobs/jobs/2901234/apply", "job_category": "Machine Learning Science",
+  "description": "<p>Build <b>LLM</b> features.</p>", "basic_qualifications": "- Experience with Python and PyTorch",
+  "preferred_qualifications": "- Masters in ML"},
+ {"id_icims": "", "title": "No id, skipped"}
+]}

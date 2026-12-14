@@ -69,3 +69,4 @@ class Score:
     matched_skills: list[str] = field(default_factory=list)
     missing_skills: list[str] = field(default_factory=list)
     method: str = "heuristic"  # heuristic | llm
+    track: str = ""  # which resume track scored it

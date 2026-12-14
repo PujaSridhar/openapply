@@ -34,9 +34,13 @@ built around the opposite choices:
 ## How it works
 
 1. **Find** – pulls open roles from company boards on Greenhouse, Lever, Ashby,
-   SmartRecruiters and Workday (experimental) using their public JSON endpoints.
-   Keeps only titles you want, dedupes cross-posted roles, marks closed ones.
-2. **Score** – compares each posting with your resume: skills weighted by how
+   SmartRecruiters and Workday (experimental) using their public JSON endpoints,
+   plus some big companies' own career sites (Amazon, Microsoft, Qualcomm,
+   Adobe, Salesforce, Intel, NVIDIA). Keeps only titles you want, dedupes
+   cross-posted roles, marks closed ones.
+2. **Score** – compares each posting with your resume (or, if you keep several
+   resumes for different roles, with each one whose roles fit the title, keeping
+   the best): skills weighted by how
    central they are to the posting (requirements count more than nice-to-haves),
    title, level, location and freshness. With a model configured, promising jobs
    also get a model review, blended 50/50 with the heuristic score.
@@ -85,14 +89,20 @@ it fits whoever you are. Then:
    - **Places:** countries, preferred cities, remote, other cities, and for
      each country whether you'd need a visa there. If you say yes, postings
      that say they don't sponsor are dropped for that country.
-   - **Limits:** most years of experience a role can ask for, how old a
-     posting can be, whether to skip roles needing citizenship or a
-     clearance, and the lowest match score to show.
+   - **Limits:** most years of experience a role can ask for, how recent a
+     posting must be (past 24 hours, 3 days, week, 2 weeks, month or any
+     time), whether to skip roles needing citizenship or a clearance, and the
+     lowest match score to show.
+   - **Resumes:** one row per resume if you keep different ones for different
+     roles (say ML in one, backend in another): a short name, the file, the
+     PDF to upload if different, and the roles it's for. See below.
    - **Companies and skills:** paste careers-page links (OpenApply works out
      the job board), tick the optional starter list, list companies to skip
      and your must-have skills.
+   - **Company career sites:** tick big companies that run their own careers
+     site.
 
-   Saving rewrites only the `search` and `sources` parts of `config.yaml` and
+   Saving rewrites only the `search`, `sources` and `tracks` parts of `config.yaml` and
    keeps the old file as `config.yaml.bak`. The page only runs on your own
    computer (`127.0.0.1`), and you can edit `config.yaml` by hand instead.
 4. **Check.** `openapply doctor` shows how your resume was read, which skills
@@ -100,6 +110,56 @@ it fits whoever you are. Then:
    company board; remove any that fail.
 5. **Run.** `openapply run`, then `openapply dashboard` to see your matches.
    Change a filter later and the next run scores everything again.
+
+### More than one resume
+
+Put each resume in `profile/` (a `.md` with `- ` bullets reads best, a PDF
+works) and add a row for it on the Filters page, or in `config.yaml`:
+
+```yaml
+tracks:
+  - name: ML
+    resume_file: profile/ml.pdf
+    titles: [machine learning engineer, ai engineer, genai engineer]
+  - name: SDE
+    resume_file: profile/sde.pdf
+    titles: [software engineer, backend engineer, frontend engineer, data engineer]
+```
+
+Every job is scored with each resume whose roles appear in its title, and the
+best score wins. The dashboard shows which resume a match used, and `kit` and
+`apply` use that resume and its PDF. A resume with no roles of its own uses the
+job titles from the Roles section. With no rows, your one `profile.resume_file`
+is used for everything.
+
+### Posting age
+
+The Filters page sets how recent a posting must be. On the dashboard, the links
+above the matches (Past 24 hours, Past 3 days, Past week...) narrow what you
+see without changing your settings. Ages come from each board's own date:
+Lever, Ashby, SmartRecruiters, Amazon and Eightfold sites give the posting
+date; Greenhouse gives the first-published date and falls back to the last
+update; Workday only says "Posted 3 days ago", so its dates are to the day.
+Postings with no date are kept by the setting and hidden by the dashboard links.
+
+### Company career sites
+
+Tick them on the Filters page, or list them in `config.yaml`:
+
+```yaml
+sources:
+  sites: [amazon, microsoft, qualcomm, adobe, salesforce, intel, nvidia]
+```
+
+Each one is read the way its own search page reads it: a few small requests
+per run, a pause between them, a plain `openapply` user agent and no sign-in.
+Searches use your job titles and countries, so keep the titles list short.
+Google, Apple and Meta aren't included: their pages need scripts or
+per-visit tokens, and OpenApply doesn't work around that. To apply, the helper
+opens the company's form; you sign in to your own account there and submit.
+
+These endpoints aren't official APIs and can change. `openapply
+check-sources` tells you which ones answer from your network.
 
 ### Optional: a model (free options)
 
@@ -144,7 +204,7 @@ sign in yourself.
 |---|---|
 | `init` | create `config.yaml` from the example |
 | `doctor` | check config, resume parsing, model and inbox settings |
-| `find` | fetch jobs from your boards (`--source lever` for one ATS) |
+| `find` | fetch jobs from your boards (`--source lever` for one ATS, `--source sites` for company sites) |
 | `score` | score jobs (`--no-llm`, `--rescore`) |
 | `list` | best matches (`--why`, `--all`, `--min 70`, `--status applied`) |
 | `show <id>` | one job with its reasons (`--full` for the posting) |
@@ -170,15 +230,24 @@ sign in yourself.
 
 - It finds jobs only on the boards you list. LinkedIn and Indeed aren't
   scraped (their terms forbid it).
-- Workday support uses the endpoint career sites load themselves; it isn't an
-  official API and may break.
+- Workday and company-site support use the endpoints career sites load
+  themselves; they aren't official APIs and may break.
 - Form pre-fill handles standard text fields and file uploads. Custom
   dropdowns and multi-page portals (Workday applications) are left to you.
 
 ## Contributing
 
 Issues and pull requests are welcome: new sources (Workable, Recruitee,
-Personio, Hacker News "Who is hiring"), better email rules, more skills.
+Personio, Hacker News "Who is hiring"), more company sites, better email
+rules, more skills.
+
+**Adding a company site.** See `openapply/sources/sites/__init__.py`. If the
+company runs Workday or Eightfold, it's one line in `WORKDAY_SITES` or
+`EIGHTFOLD_SITES`. Otherwise add a module with `parse(payload)` and
+`fetch(session, prefilter, search_terms, countries)`, save a sample response in
+`tests/fixtures/`, and test `parse()` on it. Read only what the company's own
+search page loads, without signing in; if a site blocks tools or needs tokens,
+add it to `NOT_SUPPORTED` with the reason instead.
 Run `pytest` before sending a change; tests use fixtures and need no network.
 
 MIT licensed.

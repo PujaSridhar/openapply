@@ -1,0 +1,7 @@
+{"count": 2, "positions": [
+ {"id": 446700001, "name": "Machine Learning Engineer", "location": "Bangalore, Karnataka, India",
+  "locations": ["Bangalore, Karnataka, India", "Hyderabad, Telangana, India"], "t_create": 1765584000,
+  "canonicalPositionUrl": "https://careers.qualcomm.com/careers/job/446700001", "department": "Engineering"},
+ {"id": 446700002, "name": "AI Engineer - Remote", "locations": ["Remote, United States"], "t_create": 1765584000000,
+  "department": "AI Research", "work_location_option": "remote"}
+]}

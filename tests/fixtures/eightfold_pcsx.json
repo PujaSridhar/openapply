@@ -1,0 +1,4 @@
+{"status": 200, "data": {"count": 1, "positions": [
+ {"id": 1970000123, "name": "Software Engineer II", "locations": ["Redmond, Washington, United States"],
+  "postedTs": 1765497600, "positionUrl": "/careers/job/1970000123", "department": "Software Engineering"}
+]}}

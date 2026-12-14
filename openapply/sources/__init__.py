@@ -8,7 +8,7 @@ Every module exposes:
 for titles the user would never want.
 """
 
-from . import ashby, greenhouse, lever, smartrecruiters, workday
+from . import ashby, greenhouse, lever, sites, smartrecruiters, workday
 
 REGISTRY = {
     "greenhouse": greenhouse,
@@ -16,4 +16,5 @@ REGISTRY = {
     "ashby": ashby,
     "smartrecruiters": smartrecruiters,
     "workday": workday,
+    "sites": sites,  # big companies' own career sites, see sources/sites/__init__.py
 }

@@ -43,7 +43,7 @@ search:
   #     needs_sponsorship: false      # true makes "we don't sponsor visas" a hard no here
   locations: []
   max_years_required: null            # drop roles asking for more years than this; null = no limit
-  max_age_days: 30                    # drop postings older than this
+  max_age_days: 30                    # drop postings older than this many days (1 = past 24 hours); null = any time
   block_citizenship_required: false   # true drops roles needing citizenship or a security clearance
   exclude_companies: []
   must_have_skills: []                # e.g. [Python]
@@ -60,6 +60,20 @@ sources:
   ashby: []
   smartrecruiters: []
   workday: []                         # entries look like {host: x.wd5.myworkdayjobs.com, tenant: x, site: External, name: X}
+  sites: []                           # big companies' own career sites, e.g. [amazon, microsoft, qualcomm, adobe]
+
+# Optional: more than one resume. One row per resume, with the roles it's for.
+# A job is scored with every resume whose roles fit its title; the best one is used
+# for the kit and the upload. Empty = just profile.resume_file for everything.
+# tracks:
+#   - name: Analyst
+#     resume_file: profile/analyst.pdf  # .md or .pdf; a PDF is also what gets uploaded
+#     titles: [data analyst, business analyst]
+#   - name: Backend
+#     resume_file: profile/backend.md
+#     resume_upload: profile/backend.pdf
+#     titles: [software engineer, backend engineer]
+tracks: []
 
 # Optional model for better scoring and drafting. "none" works fully offline and free.
 # Free options: groq (free tier), gemini (free tier), openrouter (free models), ollama (local).

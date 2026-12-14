@@ -70,6 +70,12 @@ ENTRY_LEVEL_PATTERNS = [r"new grad", r"new graduate", r"recent grad", r"entry[- 
                         r"university grad", r"0\s*[-–to]+\s*[12]\s*(\+\s*)?years?", r"junior", r"graduate (engineer|program)",
                         r"campus hire", r"fresher", r"class of 202\d"]
 
+# Phrases that point to an experienced hire when a posting gives no number of years.
+SENIOR_SIGNALS = [r"(demonstrated|proven|strong) track record", r"extensive (hands-on |professional )?experience",
+                  r"substantial (personal contributions|experience)", r"deep (expertise|experience)", r"\bseasoned\b",
+                  r"mentor(ing)? (junior|other) engineers", r"\b(lead|led|leading) (a |small )?teams?\b",
+                  r"technical leadership", r"significant (industry |professional )?experience"]
+
 
 @dataclass
 class LocationVerdict:
@@ -79,6 +85,7 @@ class LocationVerdict:
     country: str | None = None
     remote: bool = False
     unknown: bool = False
+    relocating: bool = False  # in your country but outside your preferred cities
 
 
 @dataclass
@@ -89,6 +96,7 @@ class FilterResult:
     location: LocationVerdict | None = None
     years_required: int | None = None
     entry_level: bool = False
+    senior_hint: str | None = None  # e.g. "demonstrated track record" when no years are stated
     title_rank: int | None = None  # index into titles_include, lower is more wanted
 
     @property
@@ -128,14 +136,25 @@ def _canon_country(name: str) -> str:
     return n
 
 
+def _rank(v: LocationVerdict) -> int:
+    """How good a fit a location is: your city > remote > anywhere in the country > a move > unclear."""
+    if v.unknown:
+        return 0
+    if v.preferred_city:
+        return 4
+    if v.remote:
+        return 3
+    return 1 if v.relocating else 2
+
+
 def judge_location(job: Job, wanted: list[dict]) -> LocationVerdict:
-    """Does any of the job's locations fit any location the user wants?"""
+    """Does any of the job's locations fit any location the user wants? Picks the best fit."""
     if not wanted:
         return LocationVerdict(True, job.location_text)
     locs = job.locations or (["Remote"] if job.remote else [])
     if not locs:
         return LocationVerdict(True, "Location not stated", unknown=True)
-    best: LocationVerdict | None = None
+    options: list[LocationVerdict] = []
     for loc in locs:
         low = loc.lower()
         is_remote = "remote" in low or (job.remote and len(locs) == 1)
@@ -147,27 +166,21 @@ def judge_location(job: Job, wanted: list[dict]) -> LocationVerdict:
             if countries and country not in countries:
                 continue
             cities = [c.lower() for c in w.get("cities") or []]
-            if not countries:
+            in_city = bool(cities) and any(_has(c, low) for c in cities)
+            if in_city:
+                options.append(LocationVerdict(True, loc, preferred_city=True, country=country, remote=is_remote))
+            elif not countries:
                 # "Remote" with no country, or a city we don't know.
                 if is_remote and w.get("remote_ok", True):
-                    v = LocationVerdict(True, f"{loc} (country not stated)", country=None, remote=True, unknown=True)
-                    best = best or v
-                elif cities and any(_has(c, low) for c in cities):
-                    return LocationVerdict(True, loc, preferred_city=True, country=country)
-                continue
-            if is_remote:
+                    options.append(LocationVerdict(True, f"{loc} (country not stated)", remote=True, unknown=True))
+            elif is_remote:
                 if w.get("remote_ok", True):
-                    v = LocationVerdict(True, f"Remote ({w['country']})", country=country, remote=True)
-                    if not best or best.unknown:
-                        best = v
-                continue
-            if not cities or any(_has(c, low) for c in cities):
-                return LocationVerdict(True, loc, preferred_city=bool(cities), country=country)
-            if w.get("relocate", True):
-                v = LocationVerdict(True, loc, country=country)
-                if not best or best.unknown:
-                    best = v
-    return best or LocationVerdict(False, job.location_text)
+                    options.append(LocationVerdict(True, f"Remote ({w['country']})", country=country, remote=True))
+            elif not cities:
+                options.append(LocationVerdict(True, loc, country=country))
+            elif w.get("relocate", True):
+                options.append(LocationVerdict(True, loc, country=country, relocating=True))
+    return max(options, key=_rank) if options else LocationVerdict(False, job.location_text)
 
 
 def years_required(description: str) -> int | None:
@@ -187,6 +200,20 @@ def years_required(description: str) -> int | None:
         if low <= 20:
             mins.append(low)
     return max(mins) if mins else None
+
+
+def hours_old(posted_at: str, now: datetime | None = None) -> float | None:
+    """Hours since a posting went up, or None when the board gives no usable date."""
+    if not posted_at:
+        return None
+    try:
+        dt = datetime.fromisoformat(posted_at.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return max(0.0, (now - dt).total_seconds() / 3600)
 
 
 def _days_old(posted_at: str, now: datetime | None = None) -> int | None:
@@ -242,6 +269,11 @@ def apply_filters(job: Job, search: dict, years_experience: float = 0, now: date
         r.blockers.append(f"Asks for {yrs}+ years of experience (your limit is {limit})")
     elif yrs is not None and yrs > years_experience + 1:
         r.concerns.append(f"Asks for {yrs}+ years of experience")
+    elif yrs is None and not r.entry_level:
+        hint = next((m.group(0) for p in SENIOR_SIGNALS if (m := re.search(p, desc))), None)
+        if hint:
+            r.senior_hint = hint
+            r.concerns.append(f"Gives no years, but asks for \"{hint}\", so it may want experienced hires")
 
     # citizenship and clearance
     if search.get("block_citizenship_required", False):
@@ -266,8 +298,10 @@ def apply_filters(job: Job, search: dict, years_experience: float = 0, now: date
         r.concerns.append(f"Says it won't sponsor a visa (\"{no.group(0).strip()}\")")
 
     # freshness
-    age = _days_old(job.posted_at, now)
+    hours = hours_old(job.posted_at, now)
     max_age = search.get("max_age_days")
-    if age is not None and max_age and age > int(max_age):
-        r.blockers.append(f"Posted {age} days ago (older than your {max_age}-day limit)")
+    if hours is not None and max_age and hours > int(max_age) * 24:
+        age = int(hours // 24)
+        r.blockers.append(f"Posted {age} day{'s' if age != 1 else ''} ago (older than your "
+                          f"{'24-hour' if int(max_age) == 1 else str(max_age) + '-day'} limit)")
     return r

@@ -70,3 +70,14 @@ config.yaml + profile/resume.md
 - Learning loop: response rate by score band, source and title, fed back into scoring.
 - Resume PDF per job (LaTeX or HTML template) from the tailored bullets.
 - Small local web UI over the same database.
+
+## After the first live run (Dec 2026)
+
+- Location now picks the best fit among a posting's places (preferred city > remote > country > other city).
+- Postings that give no years but ask for a "proven track record" and the like get a concern and fewer level points.
+- Failed boards print one summary line; the starter list dropped a board that had moved.
+- Scores carry a scoring version, so rule changes rescore saved jobs.
+- Posting-age quick picks on the Filters page and dashboard (past 24 hours to a month).
+- Resume tracks: several resumes, each with its roles; the best-fitting one scores, drafts and uploads.
+- Company career sites under `sources.sites` (Amazon, Eightfold: Microsoft, Qualcomm; Workday: Adobe, Salesforce, Intel, NVIDIA). Built on saved samples; untested against live sites until a user runs them.
+

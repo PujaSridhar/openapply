@@ -30,9 +30,23 @@ def _llm(cfg, db, enabled: bool = True):
     return LLM(settings, db)
 
 
-def _resume(cfg):
+def _resume(cfg, track_name: str | None = None):
     from .resume import load_resume
-    return load_resume(cfg.resume_path, cfg.search.get("extra_skills"))
+    return load_resume(cfg.track(track_name)["resume_file"], cfg.search.get("extra_skills"))
+
+
+def _tracks(cfg, warn=print) -> list:
+    """(track, Resume) for every resume track whose file can be read."""
+    from .resume import load_resume
+    out = []
+    for t in cfg.tracks():
+        try:
+            out.append((t, load_resume(t["resume_file"], cfg.search.get("extra_skills"))))
+        except Exception as e:
+            warn(f"  ! resume track '{t['name']}' skipped: {e}")
+    if not out:
+        raise ConfigError("No resume could be read. Check the resume files on the Filters page.")
+    return out
 
 
 def _resolve(db, ref: str) -> str:
@@ -63,21 +77,26 @@ def cmd_doctor(args):
     cfg, db = _ctx(args)
     ok = True
     print(f"Config: {cfg.path}")
-    try:
-        r = _resume(cfg)
-        print(f"Resume: {cfg.resume_path.name}: {len(r.skills)} skills, {len(r.bullets)} bullets")
-        print(f"  skills: {', '.join(sorted(r.skills))}")
-        if len(r.bullets) < 3:
-            print("  ! few bullets found. A profile/resume.md with '- ' bullets under ## Experience / ## Projects works best.")
-    except Exception as e:
-        ok = False
-        print(f"Resume: ! {e}")
+    from .resume import load_resume
+    for t in cfg.tracks():
+        try:
+            r = load_resume(t["resume_file"], cfg.search.get("extra_skills"))
+            print(f"Resume '{t['name']}': {t['resume_file'].name}: {len(r.skills)} skills, {len(r.bullets)} bullets")
+            print(f"  roles: {', '.join(t['titles']) or '(any)'}")
+            print(f"  skills: {', '.join(sorted(r.skills))}")
+            if len(r.bullets) < 3:
+                print("  ! few bullets found. A .md resume with '- ' bullets under ## Experience / ## Projects works best.")
+            if not t["resume_upload"] or not t["resume_upload"].exists():
+                print(f"  ! no PDF to upload for this resume ({t['resume_upload'] or 'not set'})")
+        except Exception as e:
+            ok = False
+            print(f"Resume '{t['name']}': ! {e}")
     n_boards = sum(len(v or []) for v in cfg.sources.values())
     print(f"Sources: {n_boards} company boards configured")
     if not n_boards:
         ok = False
         print("  ! no company boards yet. Add some on the Filters page (openapply dashboard).")
-    if not cfg.search.get("titles_include"):
+    if not cfg.all_titles():
         print("  ! no job titles set, so every title is kept. Set them on the Filters page.")
     if not cfg.search.get("locations"):
         print("  ! no places set, so jobs anywhere are kept")
@@ -117,15 +136,16 @@ def cmd_find(args):
     print(f"Checked {t['boards']} boards: {t['seen']} open roles, {t['kept']} match your titles, "
           f"{t['new']} new, {t['duplicates']} duplicates skipped, {t['closed']} closed since last time.")
     if t["errors"]:
-        print(f"{len(t['errors'])} boards failed; run `openapply check-sources` to see which.")
+        print(f"Couldn't read {len(t['errors'])}: {', '.join(t.get('failed') or [])}. They may have moved or "
+              "closed; remove them on the Filters page, or run `openapply check-sources` for details.")
 
 
 def cmd_score(args):
     from .match import score_all
     cfg, db = _ctx(args)
-    resume = _resume(cfg)
+    resumes = _tracks(cfg)
     llm = _llm(cfg, db, not args.no_llm)
-    stats = score_all(db, cfg, resume, llm, rescore=args.rescore)
+    stats = score_all(db, cfg, resumes, llm, rescore=args.rescore)
     print(f"Scored {stats['scored']} jobs ({stats['llm']} with the model); {stats['passed']} pass your filters "
           f"and score {cfg.search.get('min_score')}+. {stats['skipped_unchanged']} unchanged.")
 
@@ -184,7 +204,10 @@ def cmd_kit(args):
     cfg, db = _ctx(args)
     uid = _resolve(db, args.id)
     job, score = db.get_job(uid), db.score_for(uid)
-    resume = _resume(cfg)
+    track = cfg.track(score.track if score else None)
+    resume = _resume(cfg, track["name"])
+    if len(cfg.tracks()) > 1:
+        print(f"Using your '{track['name']}' resume ({track['resume_file'].name})")
     kit = build_kit(job, score, resume, cfg.profile, cfg.search, _llm(cfg, db, not args.no_llm),
                     cfg.search.get("extra_skills"))
     out = write_kit(kit, cfg.data_dir / "kits")
@@ -207,9 +230,11 @@ def cmd_apply(args):
     url = job.apply_url or job.url
     if job.source == "lever" and not url.rstrip("/").endswith("apply"):
         url = url.rstrip("/") + "/apply"
-    resume_file = Path(cfg.profile.get("resume_upload") or cfg.resume_path)
-    if not resume_file.is_absolute():
-        resume_file = cfg.root / resume_file
+    score = db.score_for(uid)
+    track = cfg.track(score.track if score else None)
+    resume_file = track["resume_upload"] or track["resume_file"]
+    if len(cfg.tracks()) > 1:
+        print(f"Using your '{track['name']}' resume: {resume_file.name}")
     print(f"Opening {url}")
     run_apply(url, cfg.profile, load_answers(kit_dir), resume_file if resume_file.exists() else None,
               cfg.data_dir / "browser")
@@ -230,16 +255,15 @@ def cmd_mark(args):
 
 
 def cmd_add_url(args):
-    from .match import heuristic_score
+    from .match import best_score
     from .sources.http import make_session
     from .sources.url import fetch_one
     cfg, db = _ctx(args)
     job = fetch_one(args.url, make_session())
     db.upsert_jobs([job])
-    resume = _resume(cfg)
-    score = heuristic_score(job, resume, cfg.search, float(cfg.profile.get("years_experience") or 0),
-                            cfg.search.get("extra_skills"))
-    db.save_score(job.uid, score, resume.hash)
+    score, _, resume = best_score(job, _tracks(cfg), cfg.search, float(cfg.profile.get("years_experience") or 0),
+                                  cfg.search.get("extra_skills"))
+    db.save_score(job.uid, score, "manual")
     print(f"Added {job.title} at {job.company} ({job.dedupe_key[:7]}), score {score.total}")
     for x in score.reasons + score.concerns + score.blockers:
         print(f"  {x}")
@@ -266,9 +290,14 @@ def cmd_check_sources(args):
     for source, entries in cfg.sources.items():
         for entry in entries or []:
             try:
-                n = len(REGISTRY[source].fetch(entry, session, lambda t: False)) if source != "workday" else \
-                    len(REGISTRY[source].fetch(entry, session, lambda t: False, search_terms=[""]))
-                print(f"  ok   {source}/{entry if not isinstance(entry, dict) else entry.get('name', entry)}: {n} open roles")
+                if source == "workday":
+                    n = len(REGISTRY[source].fetch(entry, session, lambda t: False, search_terms=[""]))
+                elif source == "sites":
+                    n = REGISTRY[source].check(entry, session)
+                else:
+                    n = len(REGISTRY[source].fetch(entry, session, lambda t: False))
+                name = entry if not isinstance(entry, dict) else entry.get('name', entry)
+                print(f"  ok   {source}/{name}: {n} open roles")
             except Exception as e:
                 print(f"  FAIL {source}/{entry}: {type(e).__name__} {str(e)[:100]}")
 
@@ -330,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_init)
     sub.add_parser("doctor", help="check config, resume, model and inbox settings").set_defaults(fn=cmd_doctor)
     s = sub.add_parser("find", help="fetch new jobs from your company boards")
-    s.add_argument("--source", choices=["greenhouse", "lever", "ashby", "smartrecruiters", "workday"])
+    s.add_argument("--source", choices=["greenhouse", "lever", "ashby", "smartrecruiters", "workday", "sites"])
     s.set_defaults(fn=cmd_find)
     s = sub.add_parser("score", help="score jobs against your resume")
     s.add_argument("--no-llm", action="store_true", help="heuristic only, no model calls")
