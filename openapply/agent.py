@@ -180,7 +180,8 @@ def _filled_already(f: dict) -> bool:
     return not re.match(r"^(select|choose|please select|--|select one)", val, re.I)
 
 
-OPTIONAL_BLANK = re.compile(r"preferred (first |full )?name|nick ?name|name you go by|middle name|suffix", re.I)
+OPTIONAL_BLANK = re.compile(r"preferred (first |full )?name|nick ?name|name you go by|middle name|suffix|"
+                            r"^search\b|search (for )?jobs|^keywords?$", re.I)  # last three: a site's job search box
 
 
 def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, str], resume_upload: Path | None
@@ -407,7 +408,7 @@ class AgentModel:
 
 @dataclass
 class Result:
-    outcome: str = ""  # ready | submitted | stopped | stalled | too_many_pages
+    outcome: str = ""  # ready | submitted | stopped | stalled | too_many_pages | no_form | closed
     pages: list[dict] = field(default_factory=list)
     model_calls: int = 0
     notes: list[str] = field(default_factory=list)
@@ -417,19 +418,55 @@ def _snap_signature(snap: dict) -> str:
     return json.dumps([snap.get("url"), [(f.get("label"), f.get("type")) for f in snap.get("fields") or []]])
 
 
-def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Path | None, model: AgentModel | None,
-              db, track: str, years: float = 0, location: str = "", extra_skills: dict | None = None,
-              max_pages: int = 12, log=print, wants_next=None, signer=None) -> Result:
+def page_closed(e: BaseException) -> bool:
+    """Playwright's error when the tab (or the whole browser) went away under us."""
+    return type(e).__name__ == "TargetClosedError" or "has been closed" in str(e)
+
+
+def run_agent(page, job, **kw) -> Result:
     """Drive one application. `page` is a BrowserPage (or a fake one in tests).
 
     `wants_next` (optional) returns True when another Apply is waiting; the last "Ready for you"
-    note then lets go, so that job can open in a new tab while this one stays as it is."""
+    note then lets go, so that job can open in a new tab while this one stays as it is.
+    If the tab closes mid-way, carry on in a tab the site opened from it, or stop quietly."""
     res = Result()
+    log = kw.get("log", print)
+    for _ in range(3):
+        try:
+            return _drive(page, job, res, **kw)
+        except Exception as e:
+            if not page_closed(e):
+                raise
+            follow = getattr(page, "follow", None)
+            if follow and follow():
+                log("  the tab closed and the site opened another one; carrying on there")
+                continue
+            break
+    log("  the job's tab was closed, so I stopped there")
+    res.outcome = "closed"
+    return res
+
+
+def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_upload: Path | None,
+           model: AgentModel | None, db, track: str, years: float = 0, location: str = "",
+           extra_skills: dict | None = None, max_pages: int = 12, log=print, wants_next=None,
+           signer=None) -> Result:
     stalls = no_form = 0
     allowed_text = json.dumps(facts, ensure_ascii=False) + f" {years:g}"
     for _ in range(max_pages):
         snap = page.scan()
-        if page_state(snap) == "sign_in":
+        state = page_state(snap)
+        nothing = False
+        if state == "form" and not res.pages and any((f.get("type") or "") not in SKIP_TYPES
+                                                       for f in snap.get("fields") or []):
+            first, ask0 = plan_known(snap["fields"], values, db.saved_answers(track) if db else {}, resume_upload)
+            if not first and not ask0:  # only a search box or a language picker: not the form yet
+                nothing = True
+                btns = [re.sub(r"\s+", " ", b or "").strip()[:30] for b in snap.get("buttons") or []]
+                log(f"  nothing to fill on this page yet; its buttons: {', '.join(b for b in btns[:8] if b) or 'none'}")
+                if signer is not None and any(SWITCH_TO_SIGN_IN.match(b) for b in btns):
+                    state = "sign_in"
+        if state == "sign_in":
             why = ""
             if signer is not None:  # your saved sign-in, on an application site's own page
                 done, why = signer(page)
@@ -446,7 +483,7 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
             continue
 
         questions = [f for f in snap.get("fields") or [] if (f.get("type") or "") not in SKIP_TYPES]
-        if not questions and not res.pages:
+        if (nothing or not questions) and not res.pages:
             no_form += 1
             log("  no application form on this page")
             if no_form > 4:
@@ -519,15 +556,11 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
                                 "that are yours to tick, solve any \"I'm not a robot\" check, then press Submit "
                                 "yourself. Press Hide if this note is in your way.",
                                 ["I submitted it", "Not yet"], **({"interrupt": wants_next} if wants_next else {}))
-            if choice == "I submitted it":
-                page.settle()
-                if CONFIRMED.search(page.scan().get("text") or ""):
-                    res.outcome = "submitted"
-                    return res
-                log("  I didn't see the site's confirmation page, so it isn't marked as applied. If you did submit "
-                    "it, press Mark applied on the dashboard.")
-                res.notes.append("not marked applied: no confirmation page seen")
-            elif choice == "closed":
+            if choice == "I submitted it":  # her word that she pressed Submit
+                log("  you said you submitted it")
+                res.outcome = "submitted"
+                return res
+            if choice == "closed":
                 log("  the tab was closed")
             res.outcome = "ready"
             return res
@@ -717,6 +750,23 @@ class BrowserPage:
     def __init__(self, page):
         self.page = page
         self.frames: dict = {}
+        self.popups: list = []
+        try:
+            page.on("popup", self.popups.append)  # a site may open its next step in a new tab
+        except Exception:
+            pass
+
+    def follow(self) -> bool:
+        """The tab closed: move to the newest still-open tab that this one opened, if any."""
+        for p in reversed(self.popups):
+            if not p.is_closed():
+                self.page, self.frames, self.popups = p, {}, []
+                try:
+                    p.on("popup", self.popups.append)
+                except Exception:
+                    pass
+                return True
+        return False
 
     def _frame(self, ref):
         return self.frames.get(ref.split("-")[0], self.page.main_frame)

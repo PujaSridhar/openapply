@@ -134,6 +134,8 @@ def agent_line(st: dict | None) -> str:
         "stalled": f"Last Apply: {job}. Filled {filled}, then the form didn't move on; the rest is yours.",
         "too_many_pages": f"Last Apply: {job}. Filled {filled} over many pages; the rest is yours.",
         "stopped": f"Last Apply: {job}. You stopped it.",
+        "closed": f"Last Apply: {job}. Its tab closed before you pressed \"I submitted it\". If you did submit "
+                  "it, press Mark applied next to it.",
         "error": f"Last Apply: {job} didn't start: {msg}",
     }.get(st.get("state"), "") + (f" ({msg})" if msg and st.get("state") not in ("error",) else "") + still_open
 
@@ -175,7 +177,9 @@ NAV_CSS = ("nav{display:flex;gap:14px;margin-bottom:18px;flex-wrap:wrap}nav a{co
 def render_html(data: dict, served: bool = False, token: str = "", notice: str = "") -> str:
     p = data["pipeline"]
     rate = f"{round(100 * data['responded'] / data['applied_total'])}%" if data["applied_total"] else "–"
-    out = [f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    out = ["<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+           + ("<meta http-equiv='refresh' content='20'>" if served and (data.get("agent") or {}).get("state") == "running"
+              else "") +
            f"<title>OpenApply</title><style>{CSS}{NAV_CSS}</style></head><body><main>",
            ("<nav><a href='/' class='on'>Dashboard</a><a href='/settings'>Filters</a></nav>" if served else ""),
            f"<h1>Your job search</h1><div class='muted'>Updated {data['generated'].strftime('%d %b %Y, %H:%M UTC')}</div>",
@@ -254,9 +258,9 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
 
     out.append("<h2>Applications</h2>")
     if data["apps"]:
-        out.append("<table><tr><th>Company</th><th>Role</th><th>Status</th><th>Updated</th></tr>")
+        out.append("<table><tr><th>Id</th><th>Company</th><th>Role</th><th>Status</th><th>Updated</th></tr>")
         for a in data["apps"][:100]:
-            out.append(f"<tr><td>{_e(a['company'])}</td><td>{_e(a['title'])}</td>"
+            out.append(f"<tr><td><code>{_e((a['dedupe_key'] or '')[:7])}</code></td><td>{_e(a['company'])}</td><td>{_e(a['title'])}</td>"
                        f"<td><span class='tag {a['status']}'>{_e(a['status'])}</span></td><td>{_e((a['updated_at'] or '')[:10])}</td></tr>")
         out.append("</table>")
     else:

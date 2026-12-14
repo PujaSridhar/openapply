@@ -261,11 +261,7 @@ def test_workday_pauses_for_sign_in_and_walks_to_review(setup):
     assert acts["Why do you want to work at Acme?"].startswith("I want to work on Acme")
     assert "Gender" not in acts and "Ethnicity" not in acts
     assert any("required questions on this page are yours" in p for p in page.pauses)  # the consent box
-    assert res.outcome == "ready" and res.model_calls == 1  # no confirmation page: not marked applied
-    snaps = workday() + [{"url": "u", "fields": [], "buttons": [], "text": "Thank you for applying to Acme!"}]
-    page = FakePage(snaps, pause_answers=["Continue", "Continue", "I submitted it"])
-    res = run(page, setup, FakeSession([]), job=job(source="workday", company="Acme"))
-    assert res.outcome == "submitted"
+    assert res.outcome == "submitted" and res.model_calls == 1  # her "I submitted it" is the confirmation
 
 
 def test_stops_when_the_form_does_not_move(setup):
@@ -561,3 +557,55 @@ def test_last_apply_line_says_when_the_agent_died():
     line = agent_line({"state": "ready", "pid": os.getpid(), "open": True, "title": "T", "company": "C",
                        "filled": 3, "left": 1})
     assert line.endswith("Its browser is still open.")
+
+
+class TargetClosedError(Exception):
+    pass
+
+
+def test_closed_tab_stops_quietly(setup):
+    class Closing(FakePage):
+        def pause(self, message, choices, interrupt=None):
+            raise TargetClosedError("Page.wait_for_timeout: Target page, context or browser has been closed")
+    page = Closing([greenhouse()])
+    res = run(page, setup, FakeSession([(200, {})]))
+    assert res.outcome == "closed" and res.pages  # what it filled is kept
+
+
+def test_closed_tab_follows_the_tab_the_site_opened(setup):
+    calls = []
+
+    class Closing(FakePage):
+        def pause(self, message, choices, interrupt=None):
+            if not calls:
+                calls.append(1)
+                raise TargetClosedError("Target page, context or browser has been closed")
+            return "I submitted it"
+
+        def follow(self):
+            return True
+    res = run(Closing([greenhouse()]), setup, FakeSession([(200, {}), (200, {})]))
+    assert res.outcome == "submitted"
+
+
+def test_workday_start_page_with_only_a_search_box_goes_to_sign_in(setup):
+    start = {"url": "https://nvidia.wd5.myworkdayjobs.com/x/apply", "text": "Start Your Application",
+             "fields": [{"ref": "oa-0", "type": "text", "label": "Search for jobs", "required": False,
+                         "value": "", "options": []}],
+             "buttons": ["Sign In", "Search for Jobs"]}
+    seen = []
+    page = FakePage([start, start], pause_answers=["Stop"])
+    res = run(page, setup, signer=lambda p: (seen.append(1), ("her", ""))[1])
+    assert seen and res.outcome == "stopped" and not res.pages
+
+
+def test_mark_finds_a_job_by_words(setup, capsys):
+    from openapply.cli import _resolve
+    _, db, _, _ = setup
+    a = job(company="notion", title="Data Scientist, Growth Marketing", source_id="n1")
+    b = job(company="notion", title="Software Engineer", source_id="n2")
+    db.upsert_jobs([a, b])
+    assert _resolve(db, "notion data scientist") == a.uid
+    with pytest.raises(SystemExit):
+        _resolve(db, "notion")
+    assert a.dedupe_key[:7] in capsys.readouterr().out

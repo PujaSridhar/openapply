@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import re
 import sys
 import webbrowser
 from importlib import resources
@@ -51,10 +52,24 @@ def _tracks(cfg, warn=print) -> list:
 
 
 def _resolve(db, ref: str) -> str:
+    """A short id, a full uid, or words from the company and title ("notion data scientist")."""
     uid = db.find_uid(ref)
-    if not uid:
-        sys.exit(f"No single job matches '{ref}'. Use the short id from `openapply list`.")
-    return uid
+    if uid:
+        return uid
+    words = [w for w in re.split(r"\W+", ref.lower()) if w]
+    if words and not re.fullmatch(r"[0-9a-f]{4,64}", ref):
+        q = "SELECT uid, dedupe_key, company, title FROM jobs WHERE " + " AND ".join(
+            ["lower(company || ' ' || title) LIKE ?"] * len(words))
+        rows = db.conn.execute(q + " ORDER BY active DESC, last_seen DESC", [f"%{w}%" for w in words]).fetchall()
+        if len(rows) == 1:
+            return rows[0]["uid"]
+        if rows:
+            print(f"More than one job matches '{ref}'. Use its id (the first column):")
+            for r in rows[:15]:
+                print(f"  {r['dedupe_key'][:7]}  {r['company'][:22]:<22} {r['title'][:60]}")
+            sys.exit(1)
+    sys.exit(f"No job matches '{ref}'. Use the short id from `openapply list` (or a few words of the company "
+             "and title in quotes).")
 
 
 # ---- commands ---------------------------------------------------------------------------
@@ -280,7 +295,15 @@ def cmd_apply_agent(cfg, db, uid):
                 job = db.get_job(uid)
                 who = {"company": job.company, "title": job.title}
                 write_agent_status(cfg, state="running", pid=pid, open=True, **who)
-                result = _apply_agent(cfg, db, uid, browser)
+                try:
+                    result = _apply_agent(cfg, db, uid, browser)
+                except Exception as e:  # one job going wrong shouldn't close the browser on the others
+                    from .agent import page_closed
+                    if not page_closed(e) or not browser.context.pages:
+                        raise
+                    print("The job's tab closed, so I stopped that one.")
+                    from .agent import Result
+                    result = Result(outcome="closed")
                 filled = sum(len(p["filled"]) for p in result.pages)
                 left = sum(len(p["left"]) for p in result.pages)
                 done = dict(state=result.outcome, filled=filled, left=left, calls=result.model_calls,
@@ -297,6 +320,11 @@ def cmd_apply_agent(cfg, db, uid):
         write_agent_status(cfg, state="stopped", **who)
         print("\nStopped.")
     except Exception as e:  # say why on the dashboard, not only in a traceback
+        from .agent import page_closed
+        if page_closed(e):  # the browser was quit mid-way: not a crash
+            write_agent_status(cfg, state="closed", open=False, **who)
+            print("The agent's browser closed, so it stopped.")
+            return
         write_agent_status(cfg, state="error", message=str(e)[:300], **who)
         raise
 
@@ -330,6 +358,9 @@ def _apply_agent(cfg, db, uid, browser):
         print("Marked as applied. The tracker will pick up replies.")
     elif result.outcome == "ready":
         print("Not marked as applied. Run `openapply mark <id> applied` once you submit it.")
+    elif result.outcome == "closed":
+        print("Its tab closed before you said you'd submitted it, so it isn't marked as applied. If you did "
+              "submit it, press Mark applied on the dashboard or run `openapply mark <id> applied`.")
     elif result.outcome == "no_form":
         print("No application form showed, so nothing was filled.")
     return result
@@ -549,7 +580,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="default, an application site (workday, greenhouse...) or a host; one login each")
     s.set_defaults(fn=cmd_creds)
     s = sub.add_parser("mark", help="set an application's status by hand")
-    s.add_argument("id")
+    s.add_argument("id", help='the short id from the dashboard or `openapply list`, or words like "notion data scientist"')
     s.add_argument("status", choices=STATUSES)
     s.add_argument("--note")
     s.set_defaults(fn=cmd_mark)

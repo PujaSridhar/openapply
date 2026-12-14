@@ -230,7 +230,7 @@ class DB:
         return self.conn.execute("SELECT * FROM applications WHERE uid=?", (uid,)).fetchone()
 
     def applications(self, statuses: list[str] | None = None):
-        q = """SELECT a.*, j.company, j.title, j.url, j.locations, s.total AS score
+        q = """SELECT a.*, j.company, j.title, j.url, j.locations, j.dedupe_key, s.total AS score
                FROM applications a JOIN jobs j ON j.uid = a.uid LEFT JOIN scores s ON s.uid = a.uid"""
         params: list = []
         if statuses:
