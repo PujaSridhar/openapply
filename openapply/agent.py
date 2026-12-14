@@ -429,7 +429,7 @@ def run_agent(page, job, **kw) -> Result:
     `wants_next` (optional) returns True when another Apply is waiting; the last "Ready for you"
     note then lets go, so that job can open in a new tab while this one stays as it is.
     If the tab closes mid-way, carry on in a tab the site opened from it, or stop quietly."""
-    res = Result()
+    res = kw.pop("result", None) or Result()
     log = kw.get("log", print)
     for _ in range(3):
         try:

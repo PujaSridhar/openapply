@@ -10,6 +10,7 @@ import sys
 import webbrowser
 from importlib import resources
 from pathlib import Path
+from urllib.parse import urlparse
 
 from . import __version__
 from .config import ConfigError, load_config
@@ -299,7 +300,7 @@ def cmd_apply_agent(cfg, db, uid):
                     result = _apply_agent(cfg, db, uid, browser)
                 except Exception as e:  # one job going wrong shouldn't close the browser on the others
                     from .agent import page_closed
-                    if not page_closed(e) or not browser.context.pages:
+                    if not page_closed(e) or not browser.ctx.pages:
                         raise
                     print("The job's tab closed, so I stopped that one.")
                     from .agent import Result
@@ -443,6 +444,35 @@ def cmd_mark(args):
     print(f"{job.company} / {job.title}: {args.status}")
 
 
+def cmd_selftest(args):
+    from .agent import AgentBrowser
+    from .models import Job
+    from .selftest import pick_jobs, report, save_report, try_one
+    cfg, db = _ctx(args)
+    held = read_agent_status(cfg)
+    from .agent import pid_alive
+    if held.get("open") and pid_alive(held.get("pid")):
+        sys.exit("The agent's browser is open from an Apply. Close its window (Cmd+Q) and run the selftest again.")
+    if args.url:
+        jobs = [Job(source="url", source_id=u, company=(urlparse(u).hostname or "site"), title="(link)", url=u)
+                for u in args.url]
+    else:
+        jobs = pick_jobs(db, per_site=args.per_site, only=args.site)
+    if not jobs:
+        sys.exit("No jobs to test. Run `openapply run` first, or pass --url with an application link.")
+    print(f"Testing {len(jobs)} live form(s). It fills page 1 with made-up details and never submits, signs in "
+          "or uploads. Each tab closes when it's done. Don't press anything in its window.")
+    rows = []
+    with AgentBrowser(cfg, log=lambda *a: None) as browser:
+        for i, job in enumerate(jobs, 1):
+            print(f"  {i}/{len(jobs)} {job.company}: {job.title[:50]}", flush=True)
+            rows.append(try_one(browser, cfg, db, job, use_model=args.model))
+    path = save_report(rows, cfg.data_dir)
+    print()
+    print(report(rows))
+    print(f"\nSaved to {path}")
+
+
 def cmd_add_url(args):
     from .match import best_score
     from .sources.http import make_session
@@ -584,6 +614,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("status", choices=STATUSES)
     s.add_argument("--note")
     s.set_defaults(fn=cmd_mark)
+    s = sub.add_parser("selftest", help="try the apply agent on live forms (never submits) and write a report")
+    s.add_argument("--per-site", type=int, default=2, help="forms per application site (default 2)")
+    s.add_argument("--site", action="append", choices=["workday", "greenhouse", "ashby", "lever", "smartrecruiters",
+                                                       "eightfold", "amazon", "other"],
+                   help="only this application site (repeatable)")
+    s.add_argument("--url", action="append", help="test this application link (repeatable)")
+    s.add_argument("--model", action="store_true", help="also ask your model about open questions (uses quota)")
+    s.set_defaults(fn=cmd_selftest)
     s = sub.add_parser("add-url", help="add one job from its link")
     s.add_argument("url")
     s.set_defaults(fn=cmd_add_url)
@@ -618,6 +656,27 @@ def main(argv=None):
         sys.exit(f"Config problem: {e}")
     except FileNotFoundError as e:
         sys.exit(str(e))
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
+    except Exception as e:  # one plain line for you, the full details in a file for a fix
+        sys.exit(f"Something went wrong: {type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ''}\n"
+                 f"Details are in {_save_traceback(args)}. Send that file's last lines to get it fixed.")
+
+
+def _save_traceback(args) -> str:
+    import traceback
+    try:
+        data = load_config(args.config).data_dir
+    except Exception:
+        data = Path("data")
+    path = data / "errors.log"
+    try:
+        data.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"\n--- openapply {' '.join(sys.argv[1:2])}\n{traceback.format_exc()}")
+    except OSError:
+        return "your Terminal (it couldn't be saved)"
+    return str(path)
 
 
 if __name__ == "__main__":

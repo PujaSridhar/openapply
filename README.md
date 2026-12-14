@@ -342,6 +342,16 @@ one of those sites leaks it, every account with that password is at risk,
 including any non-job account that shares it. A separate password per site
 is safer, and `--site` lets you save one for each.
 
+### Test it on live forms
+
+```bash
+openapply selftest
+```
+
+This opens a few real application forms from your job list (two per application site: Greenhouse, Ashby, Lever, Workday and so on), fills the first page with made-up details (Test Applicant, test.applicant@example.com), and closes each tab. It never presses Next, Submit or Sign In, never uploads a file, never signs in and never asks a model (add `--model` if you want that too). The report lands in `data/selftest-<date>.txt`: for each site, whether the form showed, how many fields were filled and left, whether a sign-in came first, and any error. It holds the sites' question labels and counts, nothing of yours, so you can share it in an issue to get a site fixed.
+
+If anything crashes, OpenApply prints one line and keeps the details in `data/errors.log`.
+
 ### Run it on a schedule
 
 - **Mac or Linux:** `examples/run-daily.sh` with cron, or the launchd file
@@ -361,7 +371,8 @@ is safer, and `--site` lets you save one for each.
 | `kit <id>` | write tailored drafts to `data/kits/...` |
 | `apply <id>` | pre-fill the form; you submit (`--agent` fills every page with a model) |
 | `creds set\|show\|delete\|mail` | save your job-site login and inbox app password in Keychain (`--site workday`) |
-| `mark <id> <status>` | set a status by hand (`applied`, `skipped`, `interview`...) |
+| `mark <id> <status>` | set a status by hand (`applied`, `skipped`, `interview`...); `<id>` can also be words, like `"notion data scientist"` |
+| `selftest` | try the apply agent on a few live forms per site, never submitting, and write a report (`--site workday`, `--url <link>`, `--per-site 3`) |
 | `add-url <url>` | add and score one job from its link |
 | `add-company <url>` | turn a careers page link into a config line |
 | `check-sources` | test every configured board |
