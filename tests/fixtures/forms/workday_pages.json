@@ -1,0 +1,47 @@
+[
+ {"url": "https://acme.wd1.myworkdayjobs.com/en-US/External/job/1/apply",
+  "fields": [
+   {"ref": "oa-0", "type": "email", "label": "Email Address", "required": true, "value": ""},
+   {"ref": "oa-1", "type": "password", "label": "Password", "required": true, "value": ""}
+  ],
+  "buttons": ["Sign In", "Create Account", "Forgot your password?"],
+  "text": "Sign In Email Address Password Create Account"},
+ {"url": "https://acme.wd1.myworkdayjobs.com/en-US/External/job/1/apply/myInformation",
+  "fields": [
+   {"ref": "oa-0", "type": "combobox", "label": "How Did You Hear About Us? *", "required": true, "value": ""},
+   {"ref": "oa-1", "type": "text", "label": "Given Name(s) *", "required": true, "value": ""},
+   {"ref": "oa-2", "type": "text", "label": "Family Name *", "required": true, "value": ""},
+   {"ref": "oa-3", "type": "combobox", "label": "Country *", "required": true, "value": "India"},
+   {"ref": "oa-4", "type": "tel", "label": "Phone Number *", "required": true, "value": ""}
+  ],
+  "buttons": ["Back", "Save and Continue"],
+  "text": "My Information"},
+ {"url": "https://acme.wd1.myworkdayjobs.com/en-US/External/job/1/apply/experience",
+  "fields": [
+   {"ref": "oa-0", "type": "file", "label": "Upload a resume or CV", "required": true, "value": ""},
+   {"ref": "oa-1", "type": "text", "label": "LinkedIn", "required": false, "value": ""}
+  ],
+  "buttons": ["Back", "Save and Continue"],
+  "text": "My Experience"},
+ {"url": "https://acme.wd1.myworkdayjobs.com/en-US/External/job/1/apply/questions",
+  "fields": [
+   {"ref": "oa-0", "type": "combobox", "label": "Are you legally authorized to work in the country where this job is located? *", "required": true, "value": ""},
+   {"ref": "oa-1", "type": "combobox", "label": "Will you now or in the future require sponsorship for employment visa status? *", "required": true, "value": ""},
+   {"ref": "oa-2", "type": "radio", "label": "Have you previously worked for Acme? *", "required": true, "options": [{"text": "Yes", "ref": "oa-3"}, {"text": "No", "ref": "oa-4"}], "value": ""},
+   {"ref": "oa-5", "type": "textarea", "label": "Why do you want to work at Acme?", "required": false, "value": ""}
+  ],
+  "buttons": ["Back", "Save and Continue"],
+  "text": "Application Questions"},
+ {"url": "https://acme.wd1.myworkdayjobs.com/en-US/External/job/1/apply/voluntaryDisclosures",
+  "fields": [
+   {"ref": "oa-0", "type": "combobox", "label": "Gender", "required": false, "value": ""},
+   {"ref": "oa-1", "type": "combobox", "label": "Ethnicity", "required": false, "value": ""},
+   {"ref": "oa-2", "type": "checkbox", "label": "I have read and consent to the terms and conditions *", "required": true, "value": ""}
+  ],
+  "buttons": ["Back", "Save and Continue"],
+  "text": "Voluntary Disclosures"},
+ {"url": "https://acme.wd1.myworkdayjobs.com/en-US/External/job/1/apply/review",
+  "fields": [],
+  "buttons": ["Back", "Submit"],
+  "text": "Review"}
+]

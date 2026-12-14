@@ -9,6 +9,7 @@ sections of your config.yaml and keeps the old file as config.yaml.bak.
 from __future__ import annotations
 
 import html
+import os
 import re
 import secrets
 import shutil
@@ -21,7 +22,7 @@ from urllib.parse import parse_qs, urlparse
 
 import yaml
 
-from .config import Config, ConfigError
+from .config import LLM_PRESETS, Config, ConfigError
 from .filters import COUNTRY_ALIASES
 from .report import CSS, gather, render_html
 from .sources.sites import LABELS as SITE_LABELS
@@ -405,6 +406,40 @@ def _tracks_section(raw: dict[str, Any]) -> str:
 
 # ---- server -----------------------------------------------------------------------------------
 
+_AGENT = {"proc": None}
+
+
+def start_agent(config_path: Path, ref: str, popen=None) -> str:
+    """Start `openapply apply <ref> --agent` in the background, one at a time. Returns a notice code."""
+    import importlib.util
+    import subprocess
+    import sys
+    from .db import DB
+    if not re.fullmatch(r"[0-9a-f]{4,40}", ref or ""):
+        return "nojob"
+    proc = _AGENT["proc"]
+    if proc is not None and proc.poll() is None:
+        return "busy"
+    if popen is None and importlib.util.find_spec("playwright") is None:
+        return "noplaywright"
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    db = DB(cfg.db_path)
+    try:
+        uid = db.find_uid(ref)
+    finally:
+        db.close()
+    if not uid:
+        return "nojob"
+    providers = [str(p).lower() for p in cfg.agent.get("providers") or []]
+    has_model = any(p == "ollama" or os.environ.get(LLM_PRESETS[p][2] or "_") for p in providers if p in LLM_PRESETS)
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    log = open(cfg.data_dir / "agent.log", "a", encoding="utf-8")
+    _AGENT["proc"] = (popen or subprocess.Popen)(
+        [sys.executable, "-m", "openapply.cli", "--config", str(config_path), "apply", uid, "--agent"],
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    return "started" if has_model else "nokey"
+
+
 def make_handler(config_path: Path, token: str):
     config_path = Path(config_path)
 
@@ -448,15 +483,17 @@ def make_handler(config_path: Path, token: str):
                 db = DB(cfg.db_path)
                 age = _int_or_none((parse_qs(url.query).get("age") or [""])[0], 1, 365) \
                     if (parse_qs(url.query).get("age") or [""])[0].isdigit() else None
+                notice = (parse_qs(url.query).get("agent") or [""])[0]
                 try:
-                    body = render_html(gather(db, cfg, age_days=age), served=True)
+                    body = render_html(gather(db, cfg, age_days=age), served=True, token=token, notice=notice)
                 finally:
                     db.close()
                 return self._send(200, body)
             return self._send(404, "Not found", "text/plain")
 
         def do_POST(self):
-            if not self._local_host() or urlparse(self.path).path != "/settings":
+            path = urlparse(self.path).path
+            if not self._local_host() or path not in ("/settings", "/apply"):
                 return self._send(403, "Forbidden", "text/plain")
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
@@ -468,6 +505,9 @@ def make_handler(config_path: Path, token: str):
             if not secrets.compare_digest((form.get("token") or [""])[0], token):
                 return self._send(403, "This page is out of date. Reload the Filters page and try again.",
                                   "text/plain")
+            if path == "/apply":
+                code = start_agent(config_path, (form.get("job") or [""])[0])
+                return self._send(303, "", headers={"Location": f"/?agent={code}"})
             raw = self._raw()
             try:
                 new, notes = parse_form(form, raw)

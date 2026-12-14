@@ -87,7 +87,31 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
     return {"matches": matches, "needs": needs, "pipeline": pipeline, "apps": apps, "follow": follow,
             "applied_total": applied_total, "responded": responded, "blockers": blockers.most_common(8),
             "min_score": min_score, "generated": now, "age_days": age_days, "undated": undated,
-            "show_track": len(cfg.tracks()) > 1}
+            "show_track": len(cfg.tracks()) > 1, "calls": db.calls_by_provider(),
+            "providers": [str(x).lower() for x in cfg.agent.get("providers") or []],
+            "limits": {k.lower(): v for k, v in (cfg.agent.get("daily_limit") or {}).items()}}
+
+
+AGENT_NOTICES = {
+    "started": "The apply agent is opening that job in a new browser window. It fills the form and stops before "
+               "Submit; the details go to data/agent.log.",
+    "busy": "The apply agent is already working on another application. Finish that one (close its browser "
+            "window), then press Apply again.",
+    "noplaywright": 'The apply agent needs Playwright. In your terminal: pip install -e ".[apply]" then '
+                    "playwright install chromium, then restart the dashboard.",
+    "nokey": "No model key found. Stop the dashboard, run export GEMINI_API_KEY=your-key in the same terminal, "
+             "then start it again. Without a key the agent only fills what your settings answer.",
+    "nojob": "That job wasn't found. Reload the page and try again.",
+}
+
+
+def calls_line(data: dict) -> str:
+    bits = []
+    for name in data.get("providers") or []:
+        used = (data.get("calls") or {}).get(name, 0)
+        limit = (data.get("limits") or {}).get(name)
+        bits.append(f"{name} {used}/{limit}" if limit else f"{name} {used}")
+    return "Model calls today: " + ", ".join(bits) if bits else ""
 
 
 CSS = """
@@ -108,10 +132,13 @@ td,th{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;font-
 
 
 NAV_CSS = ("nav{display:flex;gap:14px;margin-bottom:18px;flex-wrap:wrap}nav a{color:var(--accent);text-decoration:none}"
-           "nav a.on{font-weight:600;color:var(--fg)}nav.ages{font-size:14px;margin:0 0 10px}")
+           "nav a.on{font-weight:600;color:var(--fg)}nav.ages{font-size:14px;margin:0 0 10px}"
+           "form.apply{margin-top:8px;font-size:13px}form.apply button{font:inherit;font-weight:600;border:0;"
+           "border-radius:7px;padding:5px 14px;background:var(--accent);color:#fff;cursor:pointer}"
+           ".notice{background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px 12px}")
 
 
-def render_html(data: dict, served: bool = False) -> str:
+def render_html(data: dict, served: bool = False, token: str = "", notice: str = "") -> str:
     p = data["pipeline"]
     rate = f"{round(100 * data['responded'] / data['applied_total'])}%" if data["applied_total"] else "–"
     out = [f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -140,6 +167,10 @@ def render_html(data: dict, served: bool = False) -> str:
         out.append("<p class='muted'>Nothing waiting on you.</p>")
 
     out.append(f"<h2>Best new matches <span class='muted'>(score {data['min_score']}+)</span></h2>")
+    if served and notice in AGENT_NOTICES:
+        out.append(f"<p class='notice'>{_e(AGENT_NOTICES[notice])}</p>")
+    if served and token and calls_line(data):
+        out.append(f"<p class='muted' style='font-size:13px'>{_e(calls_line(data))}</p>")
     if served:
         picks = []
         for days, label in AGE_PICKS:
@@ -169,8 +200,15 @@ def render_html(data: dict, served: bool = False) -> str:
                    f"{' · ' + _e(r['status']) if r['status'] != 'new' else ''}</div><ul>")
         out += [f"<li>{_e(x)}</li>" for x in reasons[:4]]
         out += [f"<li class='c'>{_e(x)}</li>" for x in concerns[:3]]
-        out.append(f"</ul><div class='muted' style='margin-top:6px;font-size:13px'>Next: <code>openapply kit {_e(r['dedupe_key'][:7])}</code>"
-                   f" then <code>openapply apply {_e(r['dedupe_key'][:7])}</code></div></div>")
+        ref = _e(r['dedupe_key'][:7])
+        if served and token:
+            out.append(f"</ul><form method='post' action='/apply' class='apply'><input type='hidden' name='token' "
+                       f"value='{_e(token)}'><input type='hidden' name='job' value='{ref}'>"
+                       f"<button type='submit'>Apply</button><span class='muted'> fills the form, you press Submit"
+                       f"</span></form></div>")
+        else:
+            out.append(f"</ul><div class='muted' style='margin-top:6px;font-size:13px'>Next: <code>openapply kit {ref}</code>"
+                       f" then <code>openapply apply {ref} --agent</code></div></div>")
 
     out.append("<h2>Applications</h2>")
     if data["apps"]:

@@ -81,3 +81,4 @@ config.yaml + profile/resume.md
 - Resume tracks: several resumes, each with its roles; the best-fitting one scores, drafts and uploads.
 - Company career sites under `sources.sites` (Amazon, Eightfold: Microsoft, Qualcomm; Workday: Adobe, Salesforce, Intel, NVIDIA). Built on saved samples; untested against live sites until a user runs them.
 
+- Apply agent (`openapply apply <id> --agent`, or Apply on the dashboard): fills every page of a form with one batched model call per page at most, reuses saved answers, counts calls per day, falls back from Gemini to Ollama or OpenAI, and never presses Submit, signs in, types passwords, ticks boxes or answers EEO questions.

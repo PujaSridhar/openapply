@@ -84,6 +84,21 @@ llm:
   api_key_env: ""         # blank = GROQ_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY ...
   max_calls_per_run: 40   # hard cap so a run can never cost much
 
+# The apply agent: fills a whole application form in a browser and stops before Submit.
+# It uses about 0-1 model calls per page (answers your settings already give need none).
+# Put keys in environment variables only, never in this file:
+#   export GEMINI_API_KEY=...   (free key from https://aistudio.google.com/apikey)
+#   export OPENAI_API_KEY=...   (only if you add openai below; paid per use)
+# ollama runs a model on your own computer for free (https://ollama.com), no key needed.
+agent:
+  providers: [gemini]       # tried in order when one runs out, e.g. [gemini, ollama]
+  models: {}                # blank = gemini-3.1-flash-lite / gpt-4.1-mini / llama3.1:8b
+  daily_limit:
+    gemini: 200             # set to your model's requests per day (AI Studio > Rate limit)
+  seconds_between_calls: 6
+  max_calls_per_application: 12
+  max_pages: 12
+
 # Optional: read your inbox (read-only) to track replies, assessments and interviews.
 # Gmail: turn on 2-Step Verification, create an app password at
 # https://myaccount.google.com/apppasswords and export it as OPENAPPLY_IMAP_PASSWORD.

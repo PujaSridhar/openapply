@@ -67,6 +67,16 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS model_calls (
+    day TEXT, provider TEXT, n INTEGER DEFAULT 0,
+    PRIMARY KEY (day, provider)
+);
+
+CREATE TABLE IF NOT EXISTS answers (
+    track TEXT, label TEXT, options TEXT, value TEXT, updated TEXT,
+    PRIMARY KEY (track, label, options)
+);
+
 CREATE TABLE IF NOT EXISTS llm_cache (
     key TEXT PRIMARY KEY,
     response TEXT,
@@ -262,6 +272,36 @@ class DB:
     def cache_put(self, key: str, response: str) -> None:
         self.conn.execute("INSERT OR REPLACE INTO llm_cache (key, response, created) VALUES (?,?,?)",
                           (key, response, now_iso()))
+        self.conn.commit()
+
+    # ---- the apply agent ---------------------------------------------------------------
+    @staticmethod
+    def today() -> str:
+        return datetime.now().strftime("%Y-%m-%d")  # your local day, the way daily quotas feel
+
+    def calls_today(self, provider: str) -> int:
+        r = self.conn.execute("SELECT n FROM model_calls WHERE day=? AND provider=?",
+                              (self.today(), provider)).fetchone()
+        return int(r["n"]) if r else 0
+
+    def calls_by_provider(self) -> dict[str, int]:
+        rows = self.conn.execute("SELECT provider, n FROM model_calls WHERE day=?", (self.today(),)).fetchall()
+        return {r["provider"]: int(r["n"]) for r in rows}
+
+    def count_call(self, provider: str) -> None:
+        self.conn.execute("INSERT INTO model_calls (day, provider, n) VALUES (?,?,1) "
+                          "ON CONFLICT(day, provider) DO UPDATE SET n = n + 1", (self.today(), provider))
+        self.conn.commit()
+
+    def saved_answers(self, track: str) -> dict[tuple, str]:
+        rows = self.conn.execute("SELECT label, options, value FROM answers WHERE track=?", (track,)).fetchall()
+        return {(r["label"], r["options"]): r["value"] for r in rows}
+
+    def save_answer(self, track: str, label: str, options: str, value: str) -> None:
+        if not label:
+            return
+        self.conn.execute("INSERT OR REPLACE INTO answers (track, label, options, value, updated) VALUES (?,?,?,?,?)",
+                          (track, label, options, value, now_iso()))
         self.conn.commit()
 
 

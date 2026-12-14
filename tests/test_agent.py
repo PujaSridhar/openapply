@@ -1,0 +1,401 @@
+"""The apply agent, tested on recorded form pages with a fake browser and a fake model.
+
+No real browser or model is used: FakePage replays recorded pages and records every
+action, and FakeSession plays the model's HTTP API.
+"""
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from openapply import agent
+from openapply.agent import (AgentModel, advance_button, check_answers, is_forbidden_button, leave_reason,
+                             match_option, page_state, run_agent)
+from openapply.config import Config, ConfigError
+from openapply.dashboard import start_agent
+from openapply.db import DB
+from openapply.models import Job
+from openapply.report import gather, render_html
+from openapply.resume import load_resume
+
+FX = Path(__file__).parent / "fixtures"
+FORMS = FX / "forms"
+
+VALUES = {"first_name": "Alex", "last_name": "Example", "email": "alex@example.com", "phone": "+91 90000 00000",
+          "linkedin": "https://linkedin.com/in/alex", "needs_sponsorship": "No", "work_authorization": "Yes",
+          "how_did_you_hear": "Company careers page", "current_location": "Bengaluru, India",
+          "why_company": "I want to work on Acme's retrieval products, where my RAG work fits."}
+
+
+class FakePage:
+    def __init__(self, snaps, pause_answers=None):
+        self.snaps = copy.deepcopy(snaps)
+        self.i = 0
+        self.actions = []
+        self.pauses = []
+        self.pause_answers = list(pause_answers or [])
+
+    def scan(self):
+        return copy.deepcopy(self.snaps[self.i])
+
+    def _field(self, ref):
+        return next(f for f in self.snaps[self.i]["fields"] if f["ref"] == ref)
+
+    def fill(self, ref, value):
+        self.actions.append(("fill", self._field(ref)["label"], value))
+        self._field(ref)["value"] = value
+        return True
+
+    def choose(self, ref, value, option_ref=None):
+        f = self._field(ref)
+        if f["type"] == "radio":
+            assert option_ref == next(o["ref"] for o in f["options"] if o["text"] == value)
+        self.actions.append(("choose", f["label"], value))
+        self._field(ref)["value"] = value
+        return True
+
+    def upload(self, ref, path):
+        self.actions.append(("upload", self._field(ref)["label"], str(path)))
+        return True
+
+    def mark(self, ref, state):
+        pass
+
+    def click(self, text):
+        assert not is_forbidden_button(text), f"pressed {text}"
+        self.actions.append(("click", text))
+        if self.i < len(self.snaps) - 1:
+            self.i += 1
+
+    def settle(self):
+        pass
+
+    def pause(self, message, choices):
+        self.pauses.append(message)
+        if "Sign in" in message:  # she signs in herself; the form shows next
+            self.i += 1
+        return self.pause_answers.pop(0) if self.pause_answers else choices[0]
+
+
+class FakeResponse:
+    def __init__(self, status, payload):
+        self.status_code = status
+        self._payload = payload
+        self.text = json.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+class FakeSession:
+    """Answers model calls from a list of (status, answers) replies, in order."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def post(self, url, json=None, headers=None, timeout=None):
+        self.calls.append({"url": url, "body": json})
+        status, answers = self.replies.pop(0)
+        if status != 200:
+            return FakeResponse(status, {"error": {"message": "Resource has been exhausted (e.g. check quota)."}})
+        content = __import__("json").dumps({"answers": answers})
+        return FakeResponse(200, {"choices": [{"message": {"content": content}}]})
+
+
+def job(**kw):
+    base = dict(source="greenhouse", source_id="1", company="Acme", title="AI Engineer",
+                url="https://example.com/1", locations=["Bangalore, India"], description="RAG, Python, LLMs.")
+    base.update(kw)
+    return Job(**base)
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    cfg = Config({"data_dir": str(tmp_path / "data"),
+                  "agent": {"providers": ["gemini"], "seconds_between_calls": 0, "daily_limit": {"gemini": 20}}},
+                 tmp_path / "config.yaml")
+    db = DB(tmp_path / "data" / "x.db")
+    resume = load_resume(FX / "resume.md")
+    pdf = tmp_path / "resume.pdf"
+    pdf.write_bytes(b"%PDF-1.4 test")
+    return cfg, db, resume, pdf
+
+
+def run(page, setup, session=None, **kw):
+    cfg, db, resume, pdf = setup
+    model = AgentModel(cfg, db, session=session or FakeSession([]))
+    return run_agent(page, kw.pop("job", job()), values=VALUES, facts={"needs_sponsorship": "No"}, resume=resume,
+                     resume_upload=pdf, model=model, db=db, track="Main", years=1, location="Bengaluru",
+                     log=lambda *a: None, **kw)
+
+
+def greenhouse():
+    return json.loads((FORMS / "greenhouse_page.json").read_text())
+
+
+def workday():
+    return json.loads((FORMS / "workday_pages.json").read_text())
+
+
+# ---- the hard limits ----------------------------------------------------------------------------
+
+def test_leave_rules():
+    assert leave_reason({"type": "password", "label": "Password"})
+    assert leave_reason({"type": "checkbox", "label": "Send me job alerts"})
+    assert leave_reason({"type": "text", "label": "Date of birth"})
+    assert leave_reason({"type": "select", "label": "Veteran Status", "options": ["Yes", "No"]})
+    assert leave_reason({"type": "select", "label": "Which applies to you?",
+                         "options": ["Option A", "Decline to self-identify"]})
+    assert leave_reason({"type": "text", "label": "Type your full name as your electronic signature"})
+    assert leave_reason({"type": "text", "label": "First name"}) is None
+
+
+def test_never_submit_buttons():
+    for text in ("Submit", "Submit Application", "Send application", "Finish", "Confirm and submit", "Apply",
+                 "Create Account", "Sign In", "Continue to submit"):
+        assert is_forbidden_button(text), text
+        assert advance_button([text]) is None, text
+    assert advance_button(["Back", "Save and Continue"]) == "Save and Continue"
+    assert advance_button(["Next"]) == "Next"
+
+
+def test_sign_in_page_is_detected():
+    pages = workday()
+    assert page_state(pages[0]) == "sign_in"
+    assert page_state(pages[1]) == "form"
+    assert page_state({"fields": [{"type": "email", "label": "Email"}], "text": "Create an account to apply"}) == "sign_in"
+
+
+def test_match_option():
+    assert match_option("No", ["Select...", "Yes", "No"]) == "No"
+    assert match_option("Yes, I am authorized", ["Yes", "No"]) == "Yes"
+    assert match_option("I do not need sponsorship", ["Yes", "No"]) == "No"
+    assert match_option("Shipped to production users", ["None", "Built a prototype", "Shipped to production users"])
+    assert match_option("Maybe", ["Yes", "No"]) is None
+
+
+# ---- one Greenhouse page --------------------------------------------------------------------------
+
+def test_greenhouse_page_fills_and_stops_before_submit(setup):
+    session = FakeSession([(200, {"oa-8": "Shipped to production users",
+                                  "oa-9": "I built a RAG assistant over internal documents with embeddings and reranking.",
+                                  "oa-10": "MS Computer Science"})])
+    page = FakePage([greenhouse()], pause_answers=["Not yet"])
+    res = run(page, setup, session)
+    assert res.outcome == "ready" and res.model_calls == 1
+    acts = {a[1]: a[2] for a in page.actions if a[0] != "click"}
+    assert acts["First Name *"] == "Alex" and acts["Email *"] == "alex@example.com"
+    assert acts["Will you now or in the future require visa sponsorship? *"] == "No"
+    assert acts["Which of these best describes your experience with LLM applications? *"] == "Shipped to production users"
+    assert acts["Resume/CV *"].endswith("resume.pdf")
+    assert "Cover Letter" not in acts
+    for never in ("Gender", "Are you Hispanic/Latino?", "Veteran Status", "I agree to the privacy notice *",
+                  "Send me job alerts"):
+        assert never not in acts
+    assert not any(a[0] == "click" for a in page.actions)  # only Submit was on the page; never pressed
+    assert "press Submit yourself" in page.pauses[-1]
+
+
+def test_model_only_sees_what_it_needs(setup):
+    session = FakeSession([(200, {})])
+    run(FakePage([greenhouse()]), setup, session)
+    prompt = session.calls[0]["body"]["messages"][1]["content"]
+    for private in ("alex@example.com", "+91 90000", "Alex"):
+        assert private not in prompt.split("RESUME:")[0] + prompt.split("FORM (data):")[1]
+    form = prompt.split("FORM (data):")[1]
+    for asked in ("LLM applications", "retrieval system", "highest degree"):
+        assert asked in form
+    for not_asked in ("Gender", "Hispanic", "Veteran", "privacy notice", "First Name", "visa sponsorship"):
+        assert not_asked not in form
+
+
+def test_made_up_answers_are_left_for_you(setup):
+    session = FakeSession([(200, {"oa-8": "Expert",
+                                  "oa-9": "I built a Kubernetes platform serving 5 million users.",
+                                  "oa-10": None})])
+    page = FakePage([greenhouse()])
+    res = run(page, setup, session)
+    left = {s["label"]: s["reason"] for s in res.pages[0]["left"]}
+    assert "isn't one of the options" in left["Which of these best describes your experience with LLM applications? *"]
+    assert "resume doesn't show" in left["Describe a retrieval system you built."]
+    assert "couldn't answer" in left["What is your highest degree?"]
+    labels = [a[1] for a in page.actions]
+    assert "Describe a retrieval system you built." not in labels
+
+
+def test_model_cannot_fill_forbidden_fields_even_if_it_tries():
+    ask = [{"ref": "g", "type": "select", "label": "Gender", "options": ["Female", "Male"]}]
+    steps = check_answers({"g": "Female"}, ask, load_resume(FX / "resume.md"))
+    assert steps[0].action == "leave"
+
+
+# ---- Workday, page by page -----------------------------------------------------------------------
+
+def test_workday_pauses_for_sign_in_and_walks_to_review(setup):
+    session = FakeSession([(200, {"oa-0": "Yes", "oa-2": "No"})])
+    page = FakePage(workday(), pause_answers=["Continue", "Continue", "I submitted it"])
+    res = run(page, setup, session, job=job(source="workday", company="Acme"))
+    assert "Sign in" in page.pauses[0]
+    assert not any(a[0] == "fill" and "Password" in a[1] for a in page.actions)
+    clicks = [a[1] for a in page.actions if a[0] == "click"]
+    assert clicks == ["Save and Continue"] * 4
+    acts = {a[1]: a[2] for a in page.actions if a[0] in ("fill", "choose", "upload")}
+    assert acts["How Did You Hear About Us? *"] == "Company careers page"
+    assert acts["Given Name(s) *"] == "Alex" and acts["Family Name *"] == "Example"
+    assert "Country *" not in acts  # already filled on the page
+    assert acts["Upload a resume or CV"].endswith("resume.pdf")
+    assert acts["Will you now or in the future require sponsorship for employment visa status? *"] == "No"
+    assert acts["Are you legally authorized to work in the country where this job is located? *"] == "Yes"
+    assert acts["Have you previously worked for Acme? *"] == "No"
+    assert acts["Why do you want to work at Acme?"].startswith("I want to work on Acme")
+    assert "Gender" not in acts and "Ethnicity" not in acts
+    assert any("required questions on this page are yours" in p for p in page.pauses)  # the consent box
+    assert res.outcome == "submitted" and res.model_calls == 1
+
+
+def test_stops_when_the_form_does_not_move(setup):
+    pages = workday()[1:2]  # one page with a Next button that never moves on
+    page = FakePage(pages, pause_answers=["Continue", "OK"])
+    res = run(page, setup)
+    assert res.outcome == "stalled"
+
+
+# ---- thrifty: saved answers, daily limits, fallback -------------------------------------------------
+
+def test_saved_answers_mean_fewer_questions_next_time(setup):
+    cfg, db, *_ = setup
+    first = FakeSession([(200, {"oa-8": "Shipped to production users",
+                                "oa-9": "I built a RAG assistant over internal documents with embeddings and reranking.",
+                                "oa-10": "MS Computer Science"})])
+    run(FakePage([greenhouse()]), setup, first)
+    assert len(first.calls) == 1 and db.calls_today("gemini") == 1
+    # Another company's form with the same questions: the short answers come back without the model.
+    second = FakeSession([(200, {"oa-9": "I built a RAG assistant over internal documents with embeddings."})])
+    res = run(FakePage([greenhouse()]), setup, second, job=job(company="Globex", source_id="2"))
+    form = second.calls[0]["body"]["messages"][1]["content"].split("FORM (data):")[1]
+    assert "retrieval system" in form and "LLM applications" not in form and "highest degree" not in form
+    filled = {s["label"]: s["source"] for s in res.pages[0]["filled"]}
+    assert filled["Which of these best describes your experience with LLM applications? *"] == "saved"
+    assert filled["What is your highest degree?"] == "saved"
+    # A page whose questions are all answered by settings or saved answers needs no call at all.
+    page = greenhouse()
+    page["fields"] = [f for f in page["fields"] if f["ref"] != "oa-9"]
+    third = FakeSession([])
+    res = run(FakePage([page]), setup, third, job=job(company="Initech", source_id="3"))
+    assert third.calls == [] and res.model_calls == 0
+
+
+def test_company_specific_answers_are_not_saved(setup):
+    cfg, db, *_ = setup
+    session = FakeSession([(200, {"oa-2": "No", "oa-5": "I like RAG."})])
+    vals = dict(VALUES)
+    vals.pop("why_company")
+    model = AgentModel(cfg, db, session=session)
+    run_agent(FakePage(workday(), pause_answers=["Continue", "Continue", "Not yet"]), job(source="workday"),
+              values=vals, facts={}, resume=setup[2], resume_upload=setup[3], model=model, db=db, track="Main",
+              log=lambda *a: None)
+    saved_labels = {k[0] for k in db.saved_answers("Main")}
+    assert not any("why do you want" in k or "acme" in k for k in saved_labels)
+
+
+def test_daily_limit_and_fallback(setup, monkeypatch):
+    cfg, db, *_ = setup
+    monkeypatch.setenv("OPENAI_API_KEY", "k2")
+    cfg.data["agent"]["providers"] = ["gemini", "openai"]
+    cfg.data["agent"]["daily_limit"] = {"gemini": 1}
+    db.count_call("gemini")  # gemini already used its one call today
+    session = FakeSession([(200, {"x": "Yes"})])
+    model = AgentModel(cfg, db, session=session)
+    data, provider = model.ask("s", "u", cache_key="k")
+    assert provider == "openai" and "openai.com" in session.calls[0]["url"]
+    assert db.calls_by_provider() == {"gemini": 1, "openai": 1}
+
+
+def test_quota_error_falls_back_then_runs_out(setup, monkeypatch):
+    cfg, db, *_ = setup
+    cfg.data["agent"]["providers"] = ["gemini", "ollama"]
+    session = FakeSession([(429, None), (200, {"x": "No"})])
+    model = AgentModel(cfg, db, session=session)
+    data, provider = model.ask("s", "u1", cache_key="k")
+    assert provider == "ollama" and "localhost:11434" in session.calls[1]["url"]
+    session.replies = [(429, None)]
+    with pytest.raises(agent.OutOfModel):
+        model.ask("s", "u2", cache_key="k")
+
+
+def test_without_a_model_known_fields_still_fill(setup, monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY")
+    cfg, db, resume, pdf = setup
+    model = AgentModel(cfg, db)
+    assert not model.available and "GEMINI_API_KEY" in model.problems[0]
+    page = FakePage([greenhouse()])
+    res = run_agent(page, job(), values=VALUES, facts={}, resume=resume, resume_upload=pdf, model=model, db=db,
+                    track="Main", log=lambda *a: None)
+    filled = [s["label"] for s in res.pages[0]["filled"]]
+    assert "First Name *" in filled and res.model_calls == 0
+    assert any(s["reason"] == "no model set up" for s in res.pages[0]["left"])
+
+
+def test_cached_reply_is_not_counted(setup):
+    cfg, db, *_ = setup
+    session = FakeSession([(200, {"x": "Yes"})])
+    model = AgentModel(cfg, db, session=session)
+    model.ask("s", "same", cache_key="k")
+    model.ask("s", "same", cache_key="k")
+    assert len(session.calls) == 1 and db.calls_today("gemini") == 1
+
+
+# ---- config, dashboard -------------------------------------------------------------------------
+
+def test_agent_config_validation(tmp_path):
+    with pytest.raises(ConfigError):
+        Config({"agent": {"providers": ["bard"]}}, tmp_path / "c.yaml")
+    assert Config({}, tmp_path / "c.yaml").agent["providers"] == ["gemini"]
+
+
+def test_dashboard_apply_button_and_counter(setup):
+    cfg, db, *_ = setup
+    from openapply.models import Score
+    j = job()
+    db.upsert_jobs([j])
+    db.save_score(j.uid, Score(total=80, passed_filters=True), "h")
+    db.count_call("gemini")
+    html = render_html(gather(db, cfg), served=True, token="tok", notice="started")
+    assert "action='/apply'" in html and "value='tok'" in html and f"value='{j.dedupe_key[:7]}'" in html
+    assert "Model calls today: gemini 1/20" in html
+    assert "opening that job in a new browser window" in html
+    static = render_html(gather(db, cfg))
+    assert "action='/apply'" not in static and "--agent" in static
+
+
+def test_start_agent_runs_one_at_a_time(setup, tmp_path):
+    cfg, db, *_ = setup
+    import yaml
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump({"data_dir": str(tmp_path / "data")}))
+    j = job()
+    real = DB(Config(yaml.safe_load(path.read_text()), path).db_path)
+    real.upsert_jobs([j])
+    real.close()
+    started = []
+
+    class Proc:
+        def poll(self):
+            return None
+
+    def popen(cmd, **kw):
+        started.append(cmd)
+        return Proc()
+
+    agent_state = __import__("openapply.dashboard", fromlist=["_AGENT"])._AGENT
+    agent_state["proc"] = None
+    assert start_agent(path, "zz<script>", popen=popen) == "nojob"
+    assert start_agent(path, j.dedupe_key[:7], popen=popen) == "started"
+    assert started[0][-3:] == ["apply", j.uid, "--agent"]
+    assert start_agent(path, j.dedupe_key[:7], popen=popen) == "busy"
+    agent_state["proc"] = None

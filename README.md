@@ -12,7 +12,7 @@ openapply dashboard    # set your filters with clicks, then see your matches
 openapply run          # find new jobs, score them, read replies, rebuild the dashboard
 openapply list --why   # your best matches, with reasons and concerns
 openapply kit 3f9a2c1  # tailored bullets + answers for one job
-openapply apply 3f9a2c1  # opens the form, pre-fills it; you check it and press Submit
+openapply apply 3f9a2c1 --agent  # fills the whole form, page by page; you press Submit
 ```
 
 ## Why another one
@@ -182,15 +182,82 @@ providers: set `tracker.imap_host`. To try it without connecting anything:
 `openapply track --from path/to/mails/` reads `.eml` files or a Google Takeout
 `.mbox`.
 
-### Optional: the apply helper
+### Optional: the apply agent
+
+The apply agent fills a whole application form for you, page by page, and
+stops before Submit. Press **Apply** on any match in the dashboard, or run
+`openapply apply <id> --agent`.
 
 ```bash
-pip install -e ".[apply]" && playwright install chromium
-openapply kit <id> && openapply apply <id>
+pip install -e ".[pdf,apply]" && playwright install chromium
+export GEMINI_API_KEY=your-key     # free key: https://aistudio.google.com/apikey
+openapply dashboard                # start it from the same terminal
 ```
 
-The browser profile is kept in `data/browser`, so sites remember you if you
-sign in yourself.
+What happens:
+
+1. A browser window opens on the job's application form. It uses its own
+   profile in `data/browser`, so a site you sign in to stays signed in.
+2. On each page it fills what your settings already answer (name, contact
+   details, links, work authorization, sponsorship, notice period, salary,
+   relocation, how you heard), uploads the resume chosen for that job, and
+   reuses answers you gave to the same question before.
+3. Whatever is left goes to the model in **one call for the whole page**. The
+   model sees your facts, that job's resume and the questions. It doesn't see
+   your name, email or phone. A choice must match one of the options, and a
+   written answer that mentions a number or skill your resume doesn't show is
+   left for you.
+4. It presses Next / Continue / Save and Continue and repeats, Workday
+   included. On the last page a banner asks you to read everything and press
+   Submit yourself. Press **I submitted it** on the banner and the job is
+   marked applied.
+
+Fields it filled get a green outline, and required ones it left get an orange
+one. A log of what it filled and what it left, with the reason, is saved as
+`agent-log.json` in the job's kit folder.
+
+**What it never does, whatever the model says:** press Submit (or Apply,
+Send, Finish, Confirm); sign in, create an account or type a password (it
+pauses and you do it); tick or untick a checkbox (terms, consent,
+declarations, job alerts); answer gender, race, ethnicity, disability,
+veteran, age, criminal-history, signature or ID questions. Those fields are
+never sent to the model.
+
+**How many model calls an application takes.** A page needs one call only
+if something on it isn't answered by your settings or a saved answer.
+
+- Greenhouse, Lever, Ashby (one page): 0 or 1 call.
+- Workday (4 to 6 pages): usually 1 to 3 calls, fewer once your answers to the
+  standard questions are saved.
+
+**Free quota.** Google sets each model's free daily allowance per project, and
+it changes; see **Rate limit** in Google AI Studio for yours. The default
+model, `gemini-3.1-flash-lite`, has had the larger free allowance; the Flash
+models have had about 20 requests a day. Set `agent.daily_limit` to your
+number and the agent stops using Gemini for the day once it's reached. If
+Gemini says the quota is used up, it moves on to the next provider in the
+list:
+
+```yaml
+agent:
+  providers: [gemini, ollama]   # or [gemini, openai]
+  models: {gemini: gemini-3.1-flash-lite}
+  daily_limit: {gemini: 200}
+```
+
+- `ollama` runs a model on your own computer for free (https://ollama.com,
+  then `ollama pull llama3.1:8b`). No key.
+- `openai` needs `export OPENAI_API_KEY=...` and is paid per use; it defaults
+  to `gpt-4.1-mini`.
+
+The dashboard shows how many calls each provider has used today. With no
+model available, the agent still fills everything your settings answer and
+leaves the rest for you.
+
+Keys are read only from environment variables, never from `config.yaml`.
+
+The older helper, `openapply apply <id>` without `--agent`, fills only the
+fields your settings answer and uses no model.
 
 ### Run it on a schedule
 
@@ -209,7 +276,7 @@ sign in yourself.
 | `list` | best matches (`--why`, `--all`, `--min 70`, `--status applied`) |
 | `show <id>` | one job with its reasons (`--full` for the posting) |
 | `kit <id>` | write tailored drafts to `data/kits/...` |
-| `apply <id>` | pre-fill the form; you submit |
+| `apply <id>` | pre-fill the form; you submit (`--agent` fills every page with a model) |
 | `mark <id> <status>` | set a status by hand (`applied`, `skipped`, `interview`...) |
 | `add-url <url>` | add and score one job from its link |
 | `add-company <url>` | turn a careers page link into a config line |
@@ -225,6 +292,10 @@ sign in yourself.
 - Job boards see a generic `openapply` user agent, never your details.
 - Your resume goes to a model only if you configure one, and only for jobs that
   already pass your filters.
+- The apply agent sends the model that job's resume, your answers from
+  `config.yaml` (work authorization, salary and so on) and the form's
+  questions. Your name, email and phone are typed into the form, never sent
+  to the model.
 
 ## Limits
 
@@ -232,8 +303,9 @@ sign in yourself.
   scraped (their terms forbid it).
 - Workday and company-site support use the endpoints career sites load
   themselves; they aren't official APIs and may break.
-- Form pre-fill handles standard text fields and file uploads. Custom
-  dropdowns and multi-page portals (Workday applications) are left to you.
+- The apply agent was built and tested on recorded forms, not yet in a live
+  browser. Workday's repeatable sections (each job and school under My
+  Experience) and unusual custom widgets may be left to you.
 
 ## Contributing
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sys
 import webbrowser
@@ -106,7 +107,14 @@ def cmd_doctor(args):
     except ConfigError as e:
         ok = False
         print(f"Model: ! {e}")
-    import os
+    from importlib.util import find_spec
+    from .config import LLM_PRESETS
+    parts = []
+    for name in cfg.agent.get("providers") or []:
+        env = LLM_PRESETS.get(str(name).lower(), ("", "", ""))[2]
+        parts.append(f"{name} ({'key set' if not env or os.environ.get(env) else '! ' + env + ' not set'})")
+    print(f"Apply agent: {', '.join(parts)}"
+          + ("" if find_spec("playwright") else ' ! Playwright not installed: pip install -e ".[apply]" && playwright install chromium'))
     t = cfg.tracker
     if t.get("username"):
         has_pw = bool(os.environ.get(t.get("password_env") or ""))
@@ -218,10 +226,43 @@ def cmd_kit(args):
         print(f"  ! {f}")
 
 
+def cmd_apply_agent(cfg, db, uid):
+    from .agent import apply_with_agent, write_log
+    from .apply import load_answers
+    from .tailor import build_kit, write_kit
+    job, score = db.get_job(uid), db.score_for(uid)
+    track = cfg.track(score.track if score else None)
+    resume = _resume(cfg, track["name"])
+    app = db.application(uid)
+    kit_dir = Path(app["kit_dir"]) if app and app["kit_dir"] else None
+    if not kit_dir or not kit_dir.exists():
+        # The facts-only kit costs no model calls; run `openapply kit` first for drafted answers.
+        kit = build_kit(job, score, resume, cfg.profile, cfg.search, None, cfg.search.get("extra_skills"))
+        kit_dir = write_kit(kit, cfg.data_dir / "kits")
+        db.set_kit_dir(uid, str(kit_dir))
+    if len(cfg.tracks()) > 1:
+        print(f"Using your '{track['name']}' resume")
+    print(f"Apply agent: {job.title} at {job.company}. It fills the form and stops before Submit.")
+    result = apply_with_agent(cfg, db, job, track=track, resume=resume, answers=load_answers(kit_dir))
+    log_path = write_log(result, kit_dir)
+    filled = sum(len(p["filled"]) for p in result.pages)
+    left = sum(len(p["left"]) for p in result.pages)
+    print(f"\nDone: {len(result.pages)} page(s), filled {filled}, left {left} for you, "
+          f"{result.model_calls} model call(s). Log: {log_path}")
+    db.add_event(uid, "agent", detail=f"{result.outcome}: filled {filled}, left {left}, calls {result.model_calls}")
+    if result.outcome == "submitted":
+        db.set_status(uid, "applied", note="you submitted it after the apply agent filled it")
+        print("Marked as applied. The tracker will pick up replies.")
+    elif result.outcome == "ready":
+        print("Not marked as applied. Run `openapply mark <id> applied` once you submit it.")
+
+
 def cmd_apply(args):
     from .apply import load_answers, run_apply
     cfg, db = _ctx(args)
     uid = _resolve(db, args.id)
+    if args.agent:
+        return cmd_apply_agent(cfg, db, uid)
     job = db.get_job(uid)
     app = db.application(uid)
     kit_dir = Path(app["kit_dir"]) if app and app["kit_dir"] else None
@@ -382,6 +423,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(fn=cmd_kit)
     s = sub.add_parser("apply", help="open the form and pre-fill it; you review and submit")
     s.add_argument("id")
+    s.add_argument("--agent", action="store_true",
+                   help="let the AI agent fill the whole form, page by page (stops before Submit)")
     s.set_defaults(fn=cmd_apply)
     s = sub.add_parser("mark", help="set an application's status by hand")
     s.add_argument("id")

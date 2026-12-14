@@ -1,0 +1,23 @@
+{"url": "https://boards.greenhouse.io/acme/jobs/1",
+ "fields": [
+  {"ref": "oa-0", "type": "text", "label": "First Name *", "required": true, "value": ""},
+  {"ref": "oa-1", "type": "text", "label": "Last Name *", "required": true, "value": ""},
+  {"ref": "oa-2", "type": "email", "label": "Email *", "required": true, "value": ""},
+  {"ref": "oa-3", "type": "tel", "label": "Phone", "required": false, "value": ""},
+  {"ref": "oa-4", "type": "file", "label": "Resume/CV *", "required": true, "value": ""},
+  {"ref": "oa-5", "type": "file", "label": "Cover Letter", "required": false, "value": ""},
+  {"ref": "oa-6", "type": "text", "label": "LinkedIn Profile", "required": false, "value": ""},
+  {"ref": "oa-7", "type": "select", "label": "Will you now or in the future require visa sponsorship? *", "required": true,
+   "options": ["Select...", "Yes", "No"], "value": ""},
+  {"ref": "oa-8", "type": "select", "label": "Which of these best describes your experience with LLM applications? *", "required": true,
+   "options": ["Select...", "None", "Built a prototype", "Shipped to production users"], "value": ""},
+  {"ref": "oa-9", "type": "textarea", "label": "Describe a retrieval system you built.", "required": false, "value": ""},
+  {"ref": "oa-10", "type": "text", "label": "What is your highest degree?", "required": false, "value": ""},
+  {"ref": "oa-11", "type": "select", "label": "Gender", "required": false, "options": ["Select...", "Female", "Male", "Decline to self-identify"], "value": ""},
+  {"ref": "oa-12", "type": "radio", "label": "Are you Hispanic/Latino?", "required": false, "options": [{"text": "Yes", "ref": "oa-13"}, {"text": "No", "ref": "oa-14"}], "value": ""},
+  {"ref": "oa-15", "type": "select", "label": "Veteran Status", "required": false, "options": ["I am not a protected veteran", "I identify as one or more of the classifications of protected veteran", "I don't wish to answer"], "value": ""},
+  {"ref": "oa-16", "type": "checkbox", "label": "I agree to the privacy notice *", "required": true, "value": ""},
+  {"ref": "oa-17", "type": "checkbox", "label": "Send me job alerts", "required": false, "value": ""}
+ ],
+ "buttons": ["Submit Application"],
+ "text": "Apply for this job. First Name Last Name Email Resume Submit Application"}

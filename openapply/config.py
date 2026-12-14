@@ -59,6 +59,16 @@ DEFAULTS: dict[str, Any] = {
         "max_calls_per_run": 40,
         "temperature": 0.2,
     },
+    # The apply agent (openapply apply <id> --agent, or Apply on the dashboard).
+    # Keys come only from environment variables (GEMINI_API_KEY, OPENAI_API_KEY), never this file.
+    "agent": {
+        "providers": ["gemini"],          # tried in order; e.g. [gemini, ollama] falls back to a local model
+        "models": {},                     # e.g. {gemini: gemini-2.5-flash-lite}
+        "daily_limit": {"gemini": 200},   # stop using a provider for the day after this many calls
+        "seconds_between_calls": 6,
+        "max_calls_per_application": 12,
+        "max_pages": 12,
+    },
     "tracker": {
         "imap_host": "imap.gmail.com",
         "imap_port": 993,
@@ -76,7 +86,7 @@ DEFAULTS: dict[str, Any] = {
 LLM_PRESETS = {
     "openai": ("https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY"),
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY"),
-    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash", "GEMINI_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.1-flash-lite", "GEMINI_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free", "OPENROUTER_API_KEY"),
     "ollama": ("http://localhost:11434/v1", "llama3.1:8b", ""),
 }
@@ -120,6 +130,10 @@ class Config:
     @property
     def llm(self) -> dict[str, Any]:
         return self.data["llm"]
+
+    @property
+    def agent(self) -> dict[str, Any]:
+        return self.data["agent"]
 
     @property
     def tracker(self) -> dict[str, Any]:
@@ -241,6 +255,15 @@ class Config:
             names.add(str(t["name"]).lower())
             if not isinstance(t.get("titles") or [], list):
                 raise ConfigError(f"tracks[{i}].titles must be a list")
+        a = self.agent
+        if not isinstance(a.get("providers"), list) or not a["providers"]:
+            raise ConfigError("agent.providers must be a list, for example [gemini] or [gemini, ollama]")
+        for name in a["providers"]:
+            if str(name).lower() not in LLM_PRESETS:
+                raise ConfigError(f"agent.providers: unknown provider '{name}' (use {', '.join(LLM_PRESETS)})")
+        for key in ("models", "daily_limit"):
+            if not isinstance(a.get(key) or {}, dict):
+                raise ConfigError(f"agent.{key} must be a mapping")
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:
