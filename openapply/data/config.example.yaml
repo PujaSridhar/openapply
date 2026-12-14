@@ -1,0 +1,84 @@
+# OpenApply config. This file holds your personal details and is gitignored.
+# Copy it with `openapply init`, then fill it in. `openapply doctor` checks it.
+
+profile:
+  name: "Your Name"
+  email: "you@example.com"
+  phone: "+1 555 010 0000"
+  location: "City, Country"
+  linkedin: "https://www.linkedin.com/in/your-handle"
+  github: "https://github.com/your-handle"
+  website: ""
+  resume_file: profile/resume.md      # used for matching and drafting (.md best, .pdf works)
+  resume_upload: profile/resume.pdf   # the file the apply helper attaches to forms
+  years_experience: 0
+  summary: ""                          # optional one-line pitch used when no model is configured
+  # Facts you state yourself. The tool copies these into answers word for word and
+  # never makes them up. Leave "[fill in]" where you'd rather answer per application.
+  facts:
+    # Each can be one answer, or one per country, like:
+    #   work_authorization: {Canada: "Citizen", United States: "Needs an H-1B"}
+    work_authorization: "[fill in]"
+    needs_sponsorship: "[fill in]"
+    notice_period: "[fill in]"
+    salary_expectation: "[fill in]"
+    willing_to_relocate: "[fill in]"
+    how_did_you_hear: "Company careers page"
+    custom_answers: {}                 # any other question -> answer, e.g. {pronouns: "they/them"}
+
+# What you're looking for. Easiest to set with clicks: run `openapply dashboard`
+# and open the Filters page. Everything starts empty so nothing is assumed about you.
+search:
+  # A job is kept only if its title contains one of these (first = most wanted).
+  # Empty keeps every title. Example: ["software engineer", "data analyst"]
+  titles_include: []
+  # ...and dropped if its title has any of these words.
+  titles_exclude: []                  # e.g. [senior, staff, principal, manager]
+  # Where you'll work. A job passes if any of its locations fits any entry.
+  # Empty means anywhere. Example entry:
+  #   - country: Canada
+  #     cities: [Toronto]             # preferred cities; [] means anywhere in the country
+  #     remote_ok: true
+  #     relocate: true                # also accept other cities in this country
+  #     needs_sponsorship: false      # true makes "we don't sponsor visas" a hard no here
+  locations: []
+  max_years_required: null            # drop roles asking for more years than this; null = no limit
+  max_age_days: 30                    # drop postings older than this
+  block_citizenship_required: false   # true drops roles needing citizenship or a security clearance
+  exclude_companies: []
+  must_have_skills: []                # e.g. [Python]
+  min_score: 50                       # what counts as a match in `list` and the dashboard
+  extra_skills: {}                    # teach the matcher new skills: {"Temporal": ["temporal.io"]}
+
+# Company boards to watch. All are free public APIs, no keys needed.
+# Add them on the dashboard's Filters page by pasting careers-page links, or run
+# `openapply add-company <url>`. The Filters page can also add a starter list.
+# Run `openapply check-sources` to test them (companies change their boards).
+sources:
+  greenhouse: []
+  lever: []
+  ashby: []
+  smartrecruiters: []
+  workday: []                         # entries look like {host: x.wd5.myworkdayjobs.com, tenant: x, site: External, name: X}
+
+# Optional model for better scoring and drafting. "none" works fully offline and free.
+# Free options: groq (free tier), gemini (free tier), openrouter (free models), ollama (local).
+llm:
+  provider: none          # none | groq | gemini | openrouter | ollama | openai | custom
+  model: ""               # blank = the provider's default
+  base_url: ""            # only for custom
+  api_key_env: ""         # blank = GROQ_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY ...
+  max_calls_per_run: 40   # hard cap so a run can never cost much
+
+# Optional: read your inbox (read-only) to track replies, assessments and interviews.
+# Gmail: turn on 2-Step Verification, create an app password at
+# https://myaccount.google.com/apppasswords and export it as OPENAPPLY_IMAP_PASSWORD.
+tracker:
+  imap_host: imap.gmail.com
+  username: ""            # your email address
+  password_env: OPENAPPLY_IMAP_PASSWORD
+  folders: [INBOX]        # Gmail: add "[Gmail]/All Mail" to include archived mail
+  lookback_days: 30
+  follow_up_after_days: 10
+
+data_dir: data

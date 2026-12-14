@@ -1,0 +1,33 @@
+# Optional: run OpenApply in the cloud on a schedule with GitHub Actions (free for
+# public repos and within the free minutes for private ones).
+# Use a PRIVATE repo for this: your config holds personal details.
+#
+# Setup:
+#   1. Copy this file to .github/workflows/openapply.yml in your private repo.
+#   2. Add repo secrets: CONFIG_YAML (the contents of your config.yaml), RESUME_MD (your profile/resume.md),
+#      and if you use them OPENAPPLY_IMAP_PASSWORD and your model key (e.g. GROQ_API_KEY).
+#   3. The dashboard is uploaded as a build artifact on each run; the database is kept between runs with a cache.
+name: openapply
+on:
+  schedule: [{cron: "30 2,12 * * *"}]   # 08:00 and 18:00 IST
+  workflow_dispatch: {}
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install .
+      - name: Write config from secrets
+        env: {CONFIG_YAML: "${{ secrets.CONFIG_YAML }}", RESUME_MD: "${{ secrets.RESUME_MD }}"}
+        run: |
+          printf '%s' "$CONFIG_YAML" > config.yaml
+          mkdir -p profile && printf '%s' "$RESUME_MD" > profile/resume.md
+      - uses: actions/cache@v4
+        with: {path: data, key: "openapply-${{ github.run_id }}", restore-keys: "openapply-"}
+      - run: openapply run --no-llm
+        env:
+          OPENAPPLY_IMAP_PASSWORD: ${{ secrets.OPENAPPLY_IMAP_PASSWORD }}
+      - uses: actions/upload-artifact@v4
+        with: {name: dashboard, path: data/report.html}

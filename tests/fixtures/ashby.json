@@ -1,0 +1,12 @@
+{"jobs": [
+ {"id": "a1b2c3d4-0000-4000-8000-000000000001", "title": "Applied AI Engineer", "department": "Engineering", "team": "Applied AI",
+  "employmentType": "FullTime", "location": "Remote", "secondaryLocations": [], "isRemote": true, "workplaceType": "Remote",
+  "address": {"postalAddress": {"addressCountry": "United States"}},
+  "publishedAt": "2026-12-11T00:00:00.000+00:00", "isListed": true,
+  "jobUrl": "https://jobs.ashbyhq.com/gammaco/a1b2c3d4-0000-4000-8000-000000000001",
+  "applyUrl": "https://jobs.ashbyhq.com/gammaco/a1b2c3d4-0000-4000-8000-000000000001/application",
+  "descriptionPlain": "Ship LLM agents and RAG pipelines in Python and TypeScript. 1-3 years of experience. We are unable to sponsor visas at this time.",
+  "compensation": {"compensationTierSummary": "$140K – $170K"}},
+ {"id": "a1b2c3d4-0000-4000-8000-000000000002", "title": "Hidden Role", "isListed": false, "location": "Remote",
+  "jobUrl": "https://jobs.ashbyhq.com/gammaco/x", "descriptionPlain": "x"}
+]}

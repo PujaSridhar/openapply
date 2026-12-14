@@ -1,0 +1,159 @@
+"""Build the dashboard: one static HTML file you open in a browser (data/report.html)."""
+
+from __future__ import annotations
+
+import html
+import json
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from .db import STATUSES
+
+
+def _e(x) -> str:
+    return html.escape(str(x or ""))
+
+
+def short_id(uid: str, dedupe_key: str) -> str:
+    return dedupe_key[:7]
+
+
+def gather(db, cfg, limit: int = 60) -> dict:
+    min_score = int(cfg.search.get("min_score") or 50)
+    follow_days = int(cfg.tracker.get("follow_up_after_days") or 10)
+    now = datetime.now(timezone.utc)
+
+    matches = db.conn.execute(
+        """SELECT j.*, s.total, s.reasons, s.concerns, s.method, a.status FROM jobs j
+           JOIN scores s ON s.uid=j.uid JOIN applications a ON a.uid=j.uid
+           WHERE j.active=1 AND s.passed=1 AND s.total>=? AND a.status IN ('new','shortlisted','kit_ready')
+           ORDER BY s.total DESC, j.posted_at DESC LIMIT ?""", (min_score, limit)).fetchall()
+
+    since = (now - timedelta(days=14)).isoformat()
+    needs = db.conn.execute(
+        """SELECT e.*, j.company, j.title FROM events e LEFT JOIN jobs j ON j.uid=e.uid
+           WHERE e.kind IN ('oa','interview','offer') AND e.at>=? ORDER BY e.at DESC""", (since,)).fetchall()
+
+    pipeline = Counter(r["status"] for r in db.conn.execute("SELECT status FROM applications").fetchall())
+    apps = db.applications(["applied", "oa", "interview", "offer", "rejected"])
+
+    follow = []
+    for a in db.applications(["applied"]):
+        last = db.conn.execute("SELECT max(at) AS m FROM events WHERE uid=?", (a["uid"],)).fetchone()["m"]
+        ref = last or a["applied_at"] or a["updated_at"]
+        try:
+            age = (now - datetime.fromisoformat(ref.replace("Z", "+00:00"))).days
+        except Exception:
+            continue
+        if age >= follow_days:
+            follow.append((a, age))
+
+    applied_total = sum(pipeline.get(s, 0) for s in ("applied", "oa", "interview", "offer", "rejected"))
+    responded = sum(pipeline.get(s, 0) for s in ("oa", "interview", "offer"))
+    blockers = Counter()
+    for r in db.conn.execute("SELECT blockers FROM scores WHERE passed=0").fetchall():
+        for b in json.loads(r["blockers"] or "[]"):
+            key = b.split("(")[0].split('"')[0].strip()
+            key = "Posted too long ago" if key.startswith("Posted") else key
+            key = "Asks for more experience than your limit" if key.startswith("Asks for") else key
+            blockers[key] += 1
+    return {"matches": matches, "needs": needs, "pipeline": pipeline, "apps": apps, "follow": follow,
+            "applied_total": applied_total, "responded": responded, "blockers": blockers.most_common(8),
+            "min_score": min_score, "generated": now}
+
+
+CSS = """
+:root{--bg:#fafaf8;--fg:#1d1d1b;--muted:#6b6b66;--card:#fff;--line:#e6e4de;--good:#2e7d4f;--warn:#b26a00;--bad:#b3261e;--accent:#3355cc}
+@media (prefers-color-scheme:dark){:root{--bg:#161615;--fg:#ecebe7;--muted:#a3a19a;--card:#1f1f1d;--line:#34332f;--accent:#8aa2ff}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:1000px;margin:0 auto;padding:28px 20px 60px}h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:32px 0 10px}
+.muted{color:var(--muted)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}.stat b{display:block;font-size:22px}
+.job{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:10px 0}
+.job h3{margin:0;font-size:15px}.job h3 a{color:var(--fg);text-decoration:none}.job h3 a:hover{text-decoration:underline}
+.score{float:right;font-weight:600;font-variant-numeric:tabular-nums}.hi{color:var(--good)}.mid{color:var(--warn)}
+ul{margin:6px 0 0;padding-left:18px}li.c{color:var(--warn)}code{font:12px ui-monospace,Menlo,monospace;background:var(--line);padding:1px 5px;border-radius:4px}
+table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+td,th{padding:8px 10px;border-bottom:1px solid var(--line);text-align:left;font-size:14px}th{color:var(--muted);font-weight:500}
+.tag{font-size:12px;padding:1px 7px;border-radius:9px;border:1px solid var(--line)}.tag.interview,.tag.oa,.tag.offer{border-color:var(--good);color:var(--good)}.tag.rejected{color:var(--muted)}
+"""
+
+
+NAV_CSS = "nav{display:flex;gap:14px;margin-bottom:18px}nav a{color:var(--accent);text-decoration:none}nav a.on{font-weight:600;color:var(--fg)}"
+
+
+def render_html(data: dict, served: bool = False) -> str:
+    p = data["pipeline"]
+    rate = f"{round(100 * data['responded'] / data['applied_total'])}%" if data["applied_total"] else "–"
+    out = [f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+           f"<title>OpenApply</title><style>{CSS}{NAV_CSS}</style></head><body><main>",
+           ("<nav><a href='/' class='on'>Dashboard</a><a href='/settings'>Filters</a></nav>" if served else ""),
+           f"<h1>Your job search</h1><div class='muted'>Updated {data['generated'].strftime('%d %b %Y, %H:%M UTC')}</div>",
+           "<div class='grid' style='margin-top:16px'>"]
+    for label, val in (("New matches", len(data["matches"])), ("Applied", data["applied_total"]),
+                       ("Assessments", p.get("oa", 0)), ("Interviews", p.get("interview", 0)),
+                       ("Response rate", rate)):
+        out.append(f"<div class='stat'><span class='muted'>{label}</span><b>{_e(val)}</b></div>")
+    out.append("</div>")
+
+    out.append("<h2>Needs you</h2>")
+    if data["needs"] or data["follow"]:
+        out.append("<table><tr><th>When</th><th>What</th><th>Company</th><th>Email subject</th></tr>")
+        for e in data["needs"]:
+            what = {"oa": "Assessment", "interview": "Interview", "offer": "Offer"}.get(e["kind"], e["kind"])
+            out.append(f"<tr><td>{_e(e['at'][:10])}</td><td><span class='tag {e['kind']}'>{what}</span></td>"
+                       f"<td>{_e(e['company'] or '?')}</td><td>{_e(e['subject'])}</td></tr>")
+        for a, age in data["follow"][:15]:
+            out.append(f"<tr><td>{age} days</td><td><span class='tag'>Follow up?</span></td><td>{_e(a['company'])}</td>"
+                       f"<td>{_e(a['title'])}: no reply since you applied</td></tr>")
+        out.append("</table>")
+    else:
+        out.append("<p class='muted'>Nothing waiting on you.</p>")
+
+    out.append(f"<h2>Best new matches <span class='muted'>(score {data['min_score']}+)</span></h2>")
+    if not data["matches"]:
+        out.append("<p class='muted'>No new matches. Run <code>openapply run</code> or widen your search on the Filters page.</p>")
+    for r in data["matches"]:
+        total = r["total"]
+        cls = "hi" if total >= 75 else "mid"
+        reasons = json.loads(r["reasons"] or "[]")
+        concerns = json.loads(r["concerns"] or "[]")
+        locs = ", ".join(json.loads(r["locations"] or "[]")) or ("Remote" if r["remote"] else "")
+        out.append(f"<div class='job'><span class='score {cls}'>{total}</span>"
+                   f"<h3><a href='{_e(r['url'])}' target='_blank' rel='noopener'>{_e(r['title'])}</a></h3>"
+                   f"<div class='muted'>{_e(r['company'])} · {_e(locs)}"
+                   f"{' · ' + _e(r['salary']) if r['salary'] else ''} · <code>{_e(r['dedupe_key'][:7])}</code>"
+                   f"{' · ' + _e(r['status']) if r['status'] != 'new' else ''}</div><ul>")
+        out += [f"<li>{_e(x)}</li>" for x in reasons[:4]]
+        out += [f"<li class='c'>{_e(x)}</li>" for x in concerns[:3]]
+        out.append(f"</ul><div class='muted' style='margin-top:6px;font-size:13px'>Next: <code>openapply kit {_e(r['dedupe_key'][:7])}</code>"
+                   f" then <code>openapply apply {_e(r['dedupe_key'][:7])}</code></div></div>")
+
+    out.append("<h2>Applications</h2>")
+    if data["apps"]:
+        out.append("<table><tr><th>Company</th><th>Role</th><th>Status</th><th>Updated</th></tr>")
+        for a in data["apps"][:100]:
+            out.append(f"<tr><td>{_e(a['company'])}</td><td>{_e(a['title'])}</td>"
+                       f"<td><span class='tag {a['status']}'>{_e(a['status'])}</span></td><td>{_e((a['updated_at'] or '')[:10])}</td></tr>")
+        out.append("</table>")
+    else:
+        out.append("<p class='muted'>None yet.</p>")
+
+    if data["blockers"]:
+        out.append("<h2>Why jobs were filtered out</h2><table>")
+        out += [f"<tr><td>{_e(k)}</td><td style='text-align:right'>{v}</td></tr>" for k, v in data["blockers"]]
+        out.append("</table>")
+    if not served:
+        out.append("<p class='muted' style='margin-top:30px'>To change your filters with clicks, run "
+                   "<code>openapply dashboard</code>.</p>")
+    out.append("<p class='muted'>Made by OpenApply. Everything here stays on your machine.</p>")
+    out.append("</main></body></html>")
+    return "\n".join(out)
+
+
+def write_report(db, cfg) -> Path:
+    path = cfg.data_dir / "report.html"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(render_html(gather(db, cfg)), encoding="utf-8")
+    return path

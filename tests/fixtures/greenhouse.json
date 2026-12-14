@@ -1,0 +1,14 @@
+{"jobs": [
+ {"id": 4012345, "title": "Machine Learning Engineer, New Grad", "updated_at": "2026-12-10T10:00:00-05:00",
+  "first_published": "2026-12-09T10:00:00-05:00", "company_name": "Acme AI",
+  "location": {"name": "Bengaluru, Karnataka, India"}, "absolute_url": "https://job-boards.greenhouse.io/acmeai/jobs/4012345",
+  "departments": [{"name": "Engineering"}], "offices": [{"name": "Bengaluru"}],
+  "content": "&lt;p&gt;We are hiring new grads to build LLM agents.&lt;/p&gt;&lt;h3&gt;What you need&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;0-2 years of experience with Python and PyTorch&lt;/li&gt;&lt;li&gt;Experience with RAG and vector databases&lt;/li&gt;&lt;li&gt;Familiarity with Docker and FastAPI&lt;/li&gt;&lt;/ul&gt;&lt;h3&gt;Nice to have&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;Kubernetes&lt;/li&gt;&lt;/ul&gt;"},
+ {"id": 4012346, "title": "Senior Staff Software Engineer", "updated_at": "2026-12-10T10:00:00-05:00",
+  "location": {"name": "San Francisco, CA"}, "absolute_url": "https://job-boards.greenhouse.io/acmeai/jobs/4012346",
+  "departments": [], "offices": [], "content": "&lt;p&gt;8+ years of experience building distributed systems in Go.&lt;/p&gt;"},
+ {"id": 4012347, "title": "AI Engineer", "updated_at": "2026-12-12T10:00:00-05:00",
+  "location": {"name": "Remote - US"}, "absolute_url": "https://job-boards.greenhouse.io/acmeai/jobs/4012347",
+  "departments": [], "offices": [],
+  "content": "&lt;p&gt;Build LLM evals with Python. Must be a U.S. citizen with an active secret clearance.&lt;/p&gt;"}
+]}

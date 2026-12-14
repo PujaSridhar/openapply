@@ -1,0 +1,399 @@
+"""Command line: `openapply <command>`. Run `openapply --help` for the list."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+import webbrowser
+from importlib import resources
+from pathlib import Path
+
+from . import __version__
+from .config import ConfigError, load_config
+from .db import DB, STATUSES
+
+
+def _ctx(args):
+    cfg = load_config(args.config)
+    db = DB(cfg.db_path)
+    return cfg, db
+
+
+def _llm(cfg, db, enabled: bool = True):
+    if not enabled:
+        return None
+    settings = cfg.llm_settings()
+    if not settings:
+        return None
+    from .llm import LLM
+    return LLM(settings, db)
+
+
+def _resume(cfg):
+    from .resume import load_resume
+    return load_resume(cfg.resume_path, cfg.search.get("extra_skills"))
+
+
+def _resolve(db, ref: str) -> str:
+    uid = db.find_uid(ref)
+    if not uid:
+        sys.exit(f"No single job matches '{ref}'. Use the short id from `openapply list`.")
+    return uid
+
+
+# ---- commands ---------------------------------------------------------------------------
+
+def cmd_init(args):
+    target = Path(args.config or "config.yaml")
+    if target.exists() and not args.force:
+        sys.exit(f"{target} already exists (use --force to overwrite).")
+    example = resources.files("openapply").joinpath("data/config.example.yaml")
+    target.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+    Path("profile").mkdir(exist_ok=True)
+    print(f"Wrote {target}. It starts empty, so nothing is assumed about you. Next:\n"
+          "  1. Put your resume at profile/resume.md (best) or profile/resume.pdf\n"
+          "  2. Fill in the profile section of config.yaml (name, contact, facts for forms)\n"
+          "  3. openapply dashboard   (set roles, places, limits and companies on the Filters page)\n"
+          "  4. openapply doctor      (checks everything)\n"
+          "  5. openapply run         (find, score, track, report)")
+
+
+def cmd_doctor(args):
+    cfg, db = _ctx(args)
+    ok = True
+    print(f"Config: {cfg.path}")
+    try:
+        r = _resume(cfg)
+        print(f"Resume: {cfg.resume_path.name}: {len(r.skills)} skills, {len(r.bullets)} bullets")
+        print(f"  skills: {', '.join(sorted(r.skills))}")
+        if len(r.bullets) < 3:
+            print("  ! few bullets found. A profile/resume.md with '- ' bullets under ## Experience / ## Projects works best.")
+    except Exception as e:
+        ok = False
+        print(f"Resume: ! {e}")
+    n_boards = sum(len(v or []) for v in cfg.sources.values())
+    print(f"Sources: {n_boards} company boards configured")
+    if not n_boards:
+        ok = False
+        print("  ! no company boards yet. Add some on the Filters page (openapply dashboard).")
+    if not cfg.search.get("titles_include"):
+        print("  ! no job titles set, so every title is kept. Set them on the Filters page.")
+    if not cfg.search.get("locations"):
+        print("  ! no places set, so jobs anywhere are kept")
+    try:
+        s = cfg.llm_settings()
+        print(f"Model: {s['provider']} / {s['model']}" if s else "Model: none (free heuristic mode)")
+    except ConfigError as e:
+        ok = False
+        print(f"Model: ! {e}")
+    import os
+    t = cfg.tracker
+    if t.get("username"):
+        has_pw = bool(os.environ.get(t.get("password_env") or ""))
+        print(f"Inbox: {t['username']} via {t['imap_host']} ({'app password set' if has_pw else '! ' + t['password_env'] + ' not set'})")
+    else:
+        print("Inbox: not configured (tracking from email is off)")
+    def blanks(d, prefix=""):
+        for k, v in (d or {}).items():
+            if isinstance(v, dict):
+                yield from blanks(v, f"{prefix}{k}.")
+            elif v in (None, "", "[fill in]"):
+                yield f"{prefix}{k}"
+    missing = list(blanks(cfg.profile.get("facts")))
+    if missing:
+        print(f"Facts still blank: {', '.join(missing)} (answers that need them will say [fill in])")
+    for w in cfg.search.get("locations") or []:
+        if w.get("needs_sponsorship") is None:
+            print(f"  ! search.locations {w['country']}: set needs_sponsorship to true or false")
+    print("All good." if ok else "Fix the items marked ! above.")
+
+
+def cmd_find(args):
+    from .finder import find_jobs
+    cfg, db = _ctx(args)
+    print("Looking for jobs…")
+    t = find_jobs(db, cfg, only_source=args.source)
+    print(f"Checked {t['boards']} boards: {t['seen']} open roles, {t['kept']} match your titles, "
+          f"{t['new']} new, {t['duplicates']} duplicates skipped, {t['closed']} closed since last time.")
+    if t["errors"]:
+        print(f"{len(t['errors'])} boards failed; run `openapply check-sources` to see which.")
+
+
+def cmd_score(args):
+    from .match import score_all
+    cfg, db = _ctx(args)
+    resume = _resume(cfg)
+    llm = _llm(cfg, db, not args.no_llm)
+    stats = score_all(db, cfg, resume, llm, rescore=args.rescore)
+    print(f"Scored {stats['scored']} jobs ({stats['llm']} with the model); {stats['passed']} pass your filters "
+          f"and score {cfg.search.get('min_score')}+. {stats['skipped_unchanged']} unchanged.")
+
+
+def cmd_list(args):
+    import json
+    cfg, db = _ctx(args)
+    q = """SELECT j.uid, j.dedupe_key, j.company, j.title, j.locations, j.remote, s.total, s.passed, s.reasons,
+                  s.concerns, s.blockers, a.status FROM jobs j JOIN scores s ON s.uid=j.uid
+           JOIN applications a ON a.uid=j.uid WHERE j.active=1"""
+    params = []
+    if not args.all:
+        q += " AND s.passed=1 AND s.total>=?"
+        params.append(args.min if args.min is not None else int(cfg.search.get("min_score") or 50))
+    if args.status:
+        q += " AND a.status=?"
+        params.append(args.status)
+    elif not args.all:
+        q += " AND a.status IN ('new','shortlisted','kit_ready')"
+    rows = db.conn.execute(q + " ORDER BY s.total DESC LIMIT ?", params + [args.limit]).fetchall()
+    if not rows:
+        print("Nothing to show. Try `openapply run`, or `openapply list --all` to see filtered-out jobs.")
+        return
+    for r in rows:
+        locs = ", ".join(json.loads(r["locations"] or "[]"))[:40] or ("Remote" if r["remote"] else "?")
+        print(f"{r['dedupe_key'][:7]}  {r['total']:>3}  {r['company'][:22]:<22} {r['title'][:46]:<46} {locs}"
+              f"{'  [' + r['status'] + ']' if r['status'] != 'new' else ''}")
+        if args.why:
+            for x in json.loads(r["reasons"])[:3]:
+                print(f"           + {x}")
+            for x in json.loads(r["blockers"])[:2] + json.loads(r["concerns"])[:2]:
+                print(f"           - {x}")
+
+
+def cmd_show(args):
+    cfg, db = _ctx(args)
+    uid = _resolve(db, args.id)
+    job, score = db.get_job(uid), db.score_for(uid)
+    print(f"{job.title} at {job.company}\n{job.location_text}\n{job.url}\nStatus: {db.status(uid)}")
+    if job.salary:
+        print(f"Pay: {job.salary}")
+    if score:
+        print(f"\nScore {score.total}/100 ({score.method})")
+        for x in score.reasons:
+            print(f"  + {x}")
+        for x in score.concerns:
+            print(f"  - {x}")
+        for x in score.blockers:
+            print(f"  x {x}")
+    if args.full:
+        print("\n" + job.description)
+
+
+def cmd_kit(args):
+    from .tailor import build_kit, write_kit
+    cfg, db = _ctx(args)
+    uid = _resolve(db, args.id)
+    job, score = db.get_job(uid), db.score_for(uid)
+    resume = _resume(cfg)
+    kit = build_kit(job, score, resume, cfg.profile, cfg.search, _llm(cfg, db, not args.no_llm),
+                    cfg.search.get("extra_skills"))
+    out = write_kit(kit, cfg.data_dir / "kits")
+    db.set_kit_dir(uid, str(out))
+    db.set_status(uid, "kit_ready")
+    print(f"Application kit for {job.title} at {job.company}: {out / 'kit.md'}")
+    for f in kit.flags:
+        print(f"  ! {f}")
+
+
+def cmd_apply(args):
+    from .apply import load_answers, run_apply
+    cfg, db = _ctx(args)
+    uid = _resolve(db, args.id)
+    job = db.get_job(uid)
+    app = db.application(uid)
+    kit_dir = Path(app["kit_dir"]) if app and app["kit_dir"] else None
+    if not kit_dir:
+        print("No kit yet, so only your profile details will be pre-filled. Run `openapply kit` first for answers.")
+    url = job.apply_url or job.url
+    if job.source == "lever" and not url.rstrip("/").endswith("apply"):
+        url = url.rstrip("/") + "/apply"
+    resume_file = Path(cfg.profile.get("resume_upload") or cfg.resume_path)
+    if not resume_file.is_absolute():
+        resume_file = cfg.root / resume_file
+    print(f"Opening {url}")
+    run_apply(url, cfg.profile, load_answers(kit_dir), resume_file if resume_file.exists() else None,
+              cfg.data_dir / "browser")
+    answer = input("\nDid you submit the application? [y/N] ").strip().lower()
+    if answer.startswith("y"):
+        db.set_status(uid, "applied", note="submitted via apply helper")
+        print("Marked as applied. The tracker will pick up replies.")
+    else:
+        print("Left as not applied.")
+
+
+def cmd_mark(args):
+    cfg, db = _ctx(args)
+    uid = _resolve(db, args.id)
+    db.set_status(uid, args.status, note=args.note or "", force=True)
+    job = db.get_job(uid)
+    print(f"{job.company} / {job.title}: {args.status}")
+
+
+def cmd_add_url(args):
+    from .match import heuristic_score
+    from .sources.http import make_session
+    from .sources.url import fetch_one
+    cfg, db = _ctx(args)
+    job = fetch_one(args.url, make_session())
+    db.upsert_jobs([job])
+    resume = _resume(cfg)
+    score = heuristic_score(job, resume, cfg.search, float(cfg.profile.get("years_experience") or 0),
+                            cfg.search.get("extra_skills"))
+    db.save_score(job.uid, score, resume.hash)
+    print(f"Added {job.title} at {job.company} ({job.dedupe_key[:7]}), score {score.total}")
+    for x in score.reasons + score.concerns + score.blockers:
+        print(f"  {x}")
+
+
+def cmd_add_company(args):
+    from .sources.url import detect
+    found = detect(args.url)
+    if not found:
+        sys.exit("I don't recognise that careers page. Supported: Greenhouse, Lever, Ashby, SmartRecruiters, Workday.")
+    source, slug, _ = found
+    if source == "workday":
+        print(f"Add this under sources.workday in config.yaml:\n  - {{host: {slug['host']}, tenant: {slug['tenant']}, "
+              f"site: {slug['site']}, name: {slug['tenant'].capitalize()}}}")
+    else:
+        print(f"Add this under sources.{source} in config.yaml:\n  - {slug}")
+
+
+def cmd_check_sources(args):
+    from .sources import REGISTRY
+    from .sources.http import make_session
+    cfg, _ = _ctx(args)
+    session = make_session()
+    for source, entries in cfg.sources.items():
+        for entry in entries or []:
+            try:
+                n = len(REGISTRY[source].fetch(entry, session, lambda t: False)) if source != "workday" else \
+                    len(REGISTRY[source].fetch(entry, session, lambda t: False, search_terms=[""]))
+                print(f"  ok   {source}/{entry if not isinstance(entry, dict) else entry.get('name', entry)}: {n} open roles")
+            except Exception as e:
+                print(f"  FAIL {source}/{entry}: {type(e).__name__} {str(e)[:100]}")
+
+
+def cmd_track(args):
+    from .tracker import process_mails, read_imap, read_local
+    cfg, db = _ctx(args)
+    if args.source_path:
+        mails = read_local(Path(args.source_path))
+    else:
+        mails = read_imap(cfg.tracker)
+    s = process_mails(db, mails, import_unknown=not args.no_import)
+    print(f"Read {s['read']} emails: {s['hiring']} about hiring, {s['matched']} matched to applications "
+          f"({s['imported']} added from email), {s['unmatched']} not matched, {s['already_seen']} already seen.")
+
+
+def cmd_report(args):
+    from .report import write_report
+    cfg, db = _ctx(args)
+    path = write_report(db, cfg)
+    print(f"Dashboard: {path}")
+    if args.open:
+        webbrowser.open(path.as_uri())
+
+
+def cmd_dashboard(args):
+    from .dashboard import serve
+    cfg, _ = _ctx(args)  # checks the config loads before starting
+    httpd = serve(cfg.path, port=args.port, open_browser=not args.no_open,
+                  page="/settings" if args.filters else "/")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        httpd.server_close()
+
+
+def cmd_run(args):
+    cfg, db = _ctx(args)
+    cmd_find(argparse.Namespace(config=args.config, source=None))
+    cmd_score(argparse.Namespace(config=args.config, no_llm=args.no_llm, rescore=False))
+    if cfg.tracker.get("username"):
+        try:
+            cmd_track(argparse.Namespace(config=args.config, source_path=None, no_import=False))
+        except Exception as e:
+            print(f"Inbox check skipped: {e}")
+    cmd_report(argparse.Namespace(config=args.config, open=args.open))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="openapply", description="Free, self-hosted job search agent.")
+    p.add_argument("--config", "-c", help="path to config.yaml (default: ./config.yaml or $OPENAPPLY_CONFIG)")
+    p.add_argument("--version", action="version", version=f"openapply {__version__}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("init", help="create config.yaml from the example")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(fn=cmd_init)
+    sub.add_parser("doctor", help="check config, resume, model and inbox settings").set_defaults(fn=cmd_doctor)
+    s = sub.add_parser("find", help="fetch new jobs from your company boards")
+    s.add_argument("--source", choices=["greenhouse", "lever", "ashby", "smartrecruiters", "workday"])
+    s.set_defaults(fn=cmd_find)
+    s = sub.add_parser("score", help="score jobs against your resume")
+    s.add_argument("--no-llm", action="store_true", help="heuristic only, no model calls")
+    s.add_argument("--rescore", action="store_true", help="score everything again")
+    s.set_defaults(fn=cmd_score)
+    s = sub.add_parser("list", help="show your best matches")
+    s.add_argument("--all", action="store_true", help="include filtered-out jobs")
+    s.add_argument("--min", type=int, help="minimum score")
+    s.add_argument("--status", choices=STATUSES)
+    s.add_argument("--limit", type=int, default=30)
+    s.add_argument("--why", action="store_true", help="show reasons under each job")
+    s.set_defaults(fn=cmd_list)
+    s = sub.add_parser("show", help="details and reasons for one job")
+    s.add_argument("id")
+    s.add_argument("--full", action="store_true", help="print the whole posting")
+    s.set_defaults(fn=cmd_show)
+    s = sub.add_parser("kit", help="write tailored bullets and answers for one job")
+    s.add_argument("id")
+    s.add_argument("--no-llm", action="store_true")
+    s.set_defaults(fn=cmd_kit)
+    s = sub.add_parser("apply", help="open the form and pre-fill it; you review and submit")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_apply)
+    s = sub.add_parser("mark", help="set an application's status by hand")
+    s.add_argument("id")
+    s.add_argument("status", choices=STATUSES)
+    s.add_argument("--note")
+    s.set_defaults(fn=cmd_mark)
+    s = sub.add_parser("add-url", help="add one job from its link")
+    s.add_argument("url")
+    s.set_defaults(fn=cmd_add_url)
+    s = sub.add_parser("add-company", help="turn a careers page link into a config line")
+    s.add_argument("url")
+    s.set_defaults(fn=cmd_add_company)
+    sub.add_parser("check-sources", help="test every configured board").set_defaults(fn=cmd_check_sources)
+    s = sub.add_parser("track", help="read your inbox (read-only) and update statuses")
+    s.add_argument("--from", dest="source_path", help="read .eml files / an .mbox instead of IMAP")
+    s.add_argument("--no-import", action="store_true", help="don't add applications found only in email")
+    s.set_defaults(fn=cmd_track)
+    s = sub.add_parser("report", help="write the HTML dashboard")
+    s.add_argument("--open", action="store_true")
+    s.set_defaults(fn=cmd_report)
+    s = sub.add_parser("dashboard", help="open the dashboard and Filters page in your browser")
+    s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--no-open", action="store_true", help="don't open a browser")
+    s.add_argument("--filters", action="store_true", help="open straight to the Filters page")
+    s.set_defaults(fn=cmd_dashboard)
+    s = sub.add_parser("run", help="find + score + track + report")
+    s.add_argument("--no-llm", action="store_true")
+    s.add_argument("--open", action="store_true")
+    s.set_defaults(fn=cmd_run)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except ConfigError as e:
+        sys.exit(f"Config problem: {e}")
+    except FileNotFoundError as e:
+        sys.exit(str(e))
+
+
+if __name__ == "__main__":
+    main()

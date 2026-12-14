@@ -1,0 +1,23 @@
+# Your personal data never goes in the repo
+/config.yaml
+/config.yaml.bak
+/profile/
+/data/
+*.db
+*.sqlite
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+.pytest_cache/
+
+# OS
+.DS_Store

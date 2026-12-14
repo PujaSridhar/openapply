@@ -1,0 +1,9 @@
+[{"id": "5f2a1c3e-1111-4a2b-9c3d-1234567890ab", "text": "Data Scientist", "hostedUrl": "https://jobs.lever.co/betaco/5f2a1c3e-1111-4a2b-9c3d-1234567890ab",
+  "applyUrl": "https://jobs.lever.co/betaco/5f2a1c3e-1111-4a2b-9c3d-1234567890ab/apply", "createdAt": 1796947200000,
+  "workplaceType": "hybrid",
+  "categories": {"location": "Hyderabad, India", "team": "Data", "commitment": "Full-time", "allLocations": ["Hyderabad, India", "Pune, India"]},
+  "descriptionPlain": "Join our data team.", "lists": [{"text": "Requirements", "content": "<li>1+ years of experience in SQL and Python</li><li>Experience with Airflow and dbt</li><li>Tableau dashboards</li>"}],
+  "additionalPlain": "We sponsor visas.", "salaryRange": {"min": 1800000, "max": 2400000, "currency": "INR", "interval": "per-year-salary"}},
+ {"id": "6a3b2d4f-2222-4b3c-8d4e-234567890abc", "text": "Software Engineer", "hostedUrl": "https://jobs.lever.co/betaco/6a3b2d4f-2222-4b3c-8d4e-234567890abc",
+  "createdAt": 1790812800000, "categories": {"location": "London, UK", "allLocations": ["London, UK"]},
+  "descriptionPlain": "Java microservices.", "lists": []}]

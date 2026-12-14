@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- macOS: runs OpenApply at 8:00 and 18:00 while you're logged in.
+     1. Replace /PATH/TO/openapply with your clone's full path (twice).
+     2. cp examples/com.openapply.daily.plist ~/Library/LaunchAgents/
+     3. launchctl load ~/Library/LaunchAgents/com.openapply.daily.plist -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.openapply.daily</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/bash</string><string>/PATH/TO/openapply/examples/run-daily.sh</string></array>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Hour</key><integer>8</integer><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Hour</key><integer>18</integer><key>Minute</key><integer>0</integer></dict>
+  </array>
+  <key>StandardErrorPath</key><string>/tmp/openapply.err</string>
+</dict>
+</plist>

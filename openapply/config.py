@@ -1,0 +1,195 @@
+"""Load and validate config.yaml.
+
+The config is the one place a user describes themselves and what they want.
+Everything personal lives here (and in the resume file it points to), and both
+are gitignored, so the repo itself never holds anyone's data.
+"""
+
+from __future__ import annotations
+
+import copy
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+DEFAULTS: dict[str, Any] = {
+    "profile": {
+        "name": "",
+        "first_name": "",
+        "last_name": "",
+        "email": "",
+        "phone": "",
+        "location": "",
+        "linkedin": "",
+        "github": "",
+        "website": "",
+        "resume_file": "profile/resume.md",
+        "years_experience": 0,
+        "facts": {},
+    },
+    "search": {
+        "titles_include": [],
+        "titles_exclude": [],
+        "locations": [],
+        "max_years_required": None,
+        "max_age_days": 45,
+        "exclude_companies": [],
+        "block_citizenship_required": False,
+        "min_score": 50,
+        "must_have_skills": [],
+    },
+    "sources": {
+        "greenhouse": [],
+        "lever": [],
+        "ashby": [],
+        "smartrecruiters": [],
+        "workday": [],
+    },
+    "llm": {
+        "provider": "none",
+        "model": "",
+        "base_url": "",
+        "api_key_env": "",
+        "max_calls_per_run": 40,
+        "temperature": 0.2,
+    },
+    "tracker": {
+        "imap_host": "imap.gmail.com",
+        "imap_port": 993,
+        "username": "",
+        "password_env": "OPENAPPLY_IMAP_PASSWORD",
+        "folders": ["INBOX"],
+        "lookback_days": 30,
+        "follow_up_after_days": 10,
+    },
+    "data_dir": "data",
+}
+
+# Base URLs and default models for OpenAI-compatible providers.
+# All of these speak the same /chat/completions protocol, so one client covers them.
+LLM_PRESETS = {
+    "openai": ("https://api.openai.com/v1", "gpt-4o-mini", "OPENAI_API_KEY"),
+    "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash", "GEMINI_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1", "meta-llama/llama-3.3-70b-instruct:free", "OPENROUTER_API_KEY"),
+    "ollama": ("http://localhost:11434/v1", "llama3.1:8b", ""),
+}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _merge(base: dict, override: dict) -> dict:
+    out = copy.deepcopy(base)
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+class Config:
+    def __init__(self, data: dict[str, Any], path: Path | None = None):
+        self.path = path
+        self.root = path.parent if path else Path.cwd()
+        self.data = _merge(DEFAULTS, data)
+        self._fill_names()
+        self._validate()
+
+    # ---- convenience accessors -------------------------------------------------
+    @property
+    def profile(self) -> dict[str, Any]:
+        return self.data["profile"]
+
+    @property
+    def search(self) -> dict[str, Any]:
+        return self.data["search"]
+
+    @property
+    def sources(self) -> dict[str, Any]:
+        return self.data["sources"]
+
+    @property
+    def llm(self) -> dict[str, Any]:
+        return self.data["llm"]
+
+    @property
+    def tracker(self) -> dict[str, Any]:
+        return self.data["tracker"]
+
+    @property
+    def data_dir(self) -> Path:
+        p = Path(self.data["data_dir"])
+        return p if p.is_absolute() else self.root / p
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "openapply.db"
+
+    @property
+    def resume_path(self) -> Path:
+        p = Path(self.profile["resume_file"])
+        return p if p.is_absolute() else self.root / p
+
+    def llm_settings(self) -> dict[str, Any] | None:
+        """Resolved LLM settings, or None when no model is configured."""
+        llm = self.llm
+        provider = (llm.get("provider") or "none").lower()
+        if provider == "none":
+            return None
+        base, model, key_env = LLM_PRESETS.get(provider, ("", "", ""))
+        base = llm.get("base_url") or base
+        model = llm.get("model") or model
+        key_env = llm.get("api_key_env") or key_env
+        if not base or not model:
+            raise ConfigError(f"llm.provider '{provider}' needs llm.base_url and llm.model")
+        api_key = os.environ.get(key_env, "") if key_env else ""
+        if key_env and not api_key and provider != "ollama":
+            raise ConfigError(f"Set the {key_env} environment variable for llm.provider '{provider}'")
+        return {
+            "provider": provider,
+            "base_url": base.rstrip("/"),
+            "model": model,
+            "api_key": api_key,
+            "max_calls": int(llm.get("max_calls_per_run") or 40),
+            "temperature": float(llm.get("temperature") or 0.2),
+        }
+
+    # ---- internals ---------------------------------------------------------------
+    def _fill_names(self) -> None:
+        p = self.profile
+        if p.get("name") and not (p.get("first_name") and p.get("last_name")):
+            parts = p["name"].split()
+            p.setdefault("first_name", "")
+            p.setdefault("last_name", "")
+            p["first_name"] = p["first_name"] or parts[0]
+            p["last_name"] = p["last_name"] or (" ".join(parts[1:]) if len(parts) > 1 else "")
+
+    def _validate(self) -> None:
+        s = self.search
+        for key in ("titles_include", "titles_exclude", "exclude_companies", "must_have_skills"):
+            if not isinstance(s.get(key), list):
+                raise ConfigError(f"search.{key} must be a list")
+        if not isinstance(s.get("locations"), list):
+            raise ConfigError("search.locations must be a list")
+        for i, loc in enumerate(s["locations"]):
+            if not isinstance(loc, dict) or "country" not in loc:
+                raise ConfigError(f"search.locations[{i}] needs a 'country' key")
+        for name in ("greenhouse", "lever", "ashby", "smartrecruiters", "workday"):
+            if not isinstance(self.sources.get(name) or [], list):
+                raise ConfigError(f"sources.{name} must be a list")
+
+
+def load_config(path: str | os.PathLike | None = None) -> Config:
+    p = Path(path or os.environ.get("OPENAPPLY_CONFIG", "config.yaml")).resolve()
+    if not p.exists():
+        raise ConfigError(f"No config at {p}. Run `openapply init` to create one.")
+    with p.open() as fh:
+        data = yaml.safe_load(fh) or {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"{p} must be a YAML mapping")
+    return Config(data, p)
