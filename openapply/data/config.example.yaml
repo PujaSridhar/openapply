@@ -98,10 +98,19 @@ agent:
   seconds_between_calls: 6
   max_calls_per_application: 12
   max_pages: 12
+  sign_in:
+    # Save your job-site login with `openapply creds set` (it goes into your Mac's Keychain,
+    # never into this file). The agent then signs in by itself on Workday, Greenhouse and other
+    # application sites, and stops for you at human checks and phone/app codes.
+    use_saved_login: true
+    codes_from_email: true    # read the site's sign-in code or link from your inbox (needs tracker below)
+    create_accounts: false    # true: fill a site's create-account form; the terms box and button stay yours
+    extra_hosts: []           # more career-site hosts it may sign in to, e.g. [careers.example.com]
 
 # Optional: read your inbox (read-only) to track replies, assessments and interviews.
 # Gmail: turn on 2-Step Verification, create an app password at
-# https://myaccount.google.com/apppasswords and export it as OPENAPPLY_IMAP_PASSWORD.
+# https://myaccount.google.com/apppasswords, then save it with `openapply creds mail`
+# (Keychain) or export it as OPENAPPLY_IMAP_PASSWORD.
 tracker:
   imap_host: imap.gmail.com
   username: ""            # your email address

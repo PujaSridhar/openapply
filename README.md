@@ -177,7 +177,8 @@ template drafts.
 
 Gmail: turn on 2-Step Verification, create an app password at
 https://myaccount.google.com/apppasswords, put your address in
-`tracker.username`, and `export OPENAPPLY_IMAP_PASSWORD="..."`. Other
+`tracker.username`, and save the app password with `openapply creds mail`
+(or `export OPENAPPLY_IMAP_PASSWORD="..."`). Other
 providers: set `tracker.imap_host`. To try it without connecting anything:
 `openapply track --from path/to/mails/` reads `.eml` files or a Google Takeout
 `.mbox`.
@@ -233,8 +234,9 @@ agent's note sits in the top corner, has a **Hide** button, and hides itself
 while a puzzle is open, so it never covers the puzzle or its Verify button.
 
 **What it never does, whatever the model says:** press Submit (or Apply,
-Send, Finish, Confirm); solve human checks (captchas); sign in, create an account or type a password (it
-pauses and you do it); tick or untick a checkbox (terms, consent,
+Send, Finish, Confirm); solve human checks (captchas); type a password
+anywhere but an application site's own sign-in page, and only the one you
+saved (see below); press Create Account; tick or untick a checkbox (terms, consent,
 declarations, job alerts); answer gender, race, ethnicity, disability,
 veteran, age, criminal-history, signature or ID questions. Those fields are
 never sent to the model.
@@ -275,6 +277,71 @@ Keys are read only from environment variables, never from `config.yaml`.
 The older helper, `openapply apply <id>` without `--agent`, fills only the
 fields your settings answer and uses no model.
 
+### Optional: let the agent sign in for you
+
+Workday and some other sites make you sign in to apply. Save your login once
+and the agent signs in by itself:
+
+```bash
+openapply creds set                  # asks for the email and password in the terminal
+openapply creds set --site workday   # a separate login just for Workday sites
+openapply creds show                 # lists what's saved (passwords are never shown)
+openapply creds delete --site workday
+```
+
+The login goes into your computer's own password store (Keychain on a Mac;
+the first time, macOS asks whether Python may use it: choose **Always
+Allow**). It is never written to `config.yaml`, the database, the logs or the
+dashboard, and never sent to a model. Type it only into `openapply creds set`,
+never into a chat or a file.
+
+How it's used:
+
+- Only on the sign-in page of an application site: Workday
+  (`myworkdayjobs.com`), Greenhouse, Ashby, Lever, SmartRecruiters, Eightfold,
+  Amazon Jobs, plus any hosts you add to `agent.sign_in.extra_hosts`. The
+  agent checks the page's real address, not what the page says, and types
+  only into the top page, never into an embedded frame or pop-up.
+- It picks the login saved for that exact host, then for that site
+  (`--site workday`), then the default one.
+- It tries the password once per site per application. If it doesn't work,
+  or the site wants a human check or a code from your phone or an
+  authenticator app, it stops and shows its note so you can finish.
+- It signs in to accounts you already have. With
+  `agent.sign_in.create_accounts: true` it fills a site's create-account form
+  with your saved email and password, and leaves the terms box and the
+  **Create Account** button for you. Workday's create-account form has a
+  required terms box, so a new Workday account always needs that one click
+  from you.
+
+**Codes and links from your email.** If a site emails a sign-in code or a
+verify link right after the agent signs in, the agent can read it from your
+inbox and carry on. It uses the inbox settings above (`tracker.username`),
+with a Gmail app password saved by `openapply creds mail` (in Keychain). To
+make one: turn on 2-Step Verification for your Google account, open
+https://myaccount.google.com/apppasswords, create one named OpenApply, and
+paste the 16 letters into `openapply creds mail`. Safeguards:
+
+- Inbox opened read-only: nothing is marked read, moved or deleted.
+- Only mail sent to your address, arriving after the agent asked for the code
+  and within 10 minutes.
+- The sender's address (not its display name) must be the job site's own
+  mail domain, or the company's own domain for its Workday site.
+- Only when exactly one such email came in, holding exactly one code or one
+  link, and a link must go to the same site. Anything else, it stops and you
+  enter it.
+- The code or link is never logged; the log says only which domain it came
+  from. It only works for the application sites above, never banks or
+  payment sites.
+
+Turn either part off with `agent.sign_in.use_saved_login: false` or
+`codes_from_email: false`.
+
+**A note on passwords.** Many people reuse one password across job sites. If
+one of those sites leaks it, every account with that password is at risk,
+including any non-job account that shares it. A separate password per site
+is safer, and `--site` lets you save one for each.
+
 ### Run it on a schedule
 
 - **Mac or Linux:** `examples/run-daily.sh` with cron, or the launchd file
@@ -293,6 +360,7 @@ fields your settings answer and uses no model.
 | `show <id>` | one job with its reasons (`--full` for the posting) |
 | `kit <id>` | write tailored drafts to `data/kits/...` |
 | `apply <id>` | pre-fill the form; you submit (`--agent` fills every page with a model) |
+| `creds set\|show\|delete\|mail` | save your job-site login and inbox app password in Keychain (`--site workday`) |
 | `mark <id> <status>` | set a status by hand (`applied`, `skipped`, `interview`...) |
 | `add-url <url>` | add and score one job from its link |
 | `add-company <url>` | turn a careers page link into a config line |
@@ -312,6 +380,9 @@ fields your settings answer and uses no model.
   `config.yaml` (work authorization, salary and so on) and the form's
   questions. Your name, email and phone are typed into the form, never sent
   to the model.
+- Saved sign-ins and the inbox app password live in your system keyring
+  (Keychain on a Mac). They are typed only into application sites' own
+  sign-in pages and never logged, shown or sent to a model.
 
 ## Limits
 

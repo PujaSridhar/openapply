@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -68,6 +69,12 @@ DEFAULTS: dict[str, Any] = {
         "seconds_between_calls": 6,
         "max_calls_per_application": 12,
         "max_pages": 12,
+        "sign_in": {                      # your login lives in Keychain: openapply creds set
+            "use_saved_login": True,      # sign in by itself on application sites (Workday, Greenhouse...)
+            "codes_from_email": True,     # read the site's sign-in code or link from your inbox (tracker settings)
+            "create_accounts": False,     # fill a site's create-account form for you (terms box stays yours)
+            "extra_hosts": [],            # more career-site hosts it may sign in to, e.g. careers.example.com
+        },
     },
     "tracker": {
         "imap_host": "imap.gmail.com",
@@ -264,6 +271,14 @@ class Config:
         for key in ("models", "daily_limit"):
             if not isinstance(a.get(key) or {}, dict):
                 raise ConfigError(f"agent.{key} must be a mapping")
+        sign = a.get("sign_in") or {}
+        if not isinstance(sign, dict):
+            raise ConfigError("agent.sign_in must be a mapping")
+        if not isinstance(sign.get("extra_hosts") or [], list):
+            raise ConfigError("agent.sign_in.extra_hosts must be a list of hosts")
+        for h in sign.get("extra_hosts") or []:
+            if not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", str(h).lower().strip().lstrip(".")):
+                raise ConfigError(f"agent.sign_in.extra_hosts: '{h}' isn't a host like careers.example.com")
 
 
 def load_config(path: str | os.PathLike | None = None) -> Config:

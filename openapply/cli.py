@@ -115,10 +115,17 @@ def cmd_doctor(args):
         parts.append(f"{name} ({'key set' if not env or os.environ.get(env) else '! ' + env + ' not set'})")
     print(f"Apply agent: {', '.join(parts)}"
           + ("" if find_spec("playwright") else ' ! Playwright not installed: pip install -e ".[apply]" && playwright install chromium'))
+    try:
+        from . import creds
+        saved = [site for site, _ in creds.listing()]
+        print("Saved sign-ins: " + (", ".join(saved) if saved else "none (openapply creds set)"))
+    except Exception:
+        print('Saved sign-ins: unavailable (pip install -e ".[apply]" for keyring)')
     t = cfg.tracker
     if t.get("username"):
-        has_pw = bool(os.environ.get(t.get("password_env") or ""))
-        print(f"Inbox: {t['username']} via {t['imap_host']} ({'app password set' if has_pw else '! ' + t['password_env'] + ' not set'})")
+        from .mailcode import imap_password
+        has_pw = bool(imap_password(t))
+        print(f"Inbox: {t['username']} via {t['imap_host']} ({'app password set' if has_pw else '! no app password: openapply creds mail'})")
     else:
         print("Inbox: not configured (tracking from email is off)")
     def blanks(d, prefix=""):
@@ -358,6 +365,45 @@ def cmd_apply(args):
         print("Left as not applied.")
 
 
+def cmd_creds(args, kr=None, ask=input, secret=None):
+    """Keychain only: the password is typed into the terminal, never into config.yaml or a chat."""
+    import getpass
+    from . import creds
+    secret = secret or getpass.getpass
+    if args.action == "show":
+        rows = creds.listing(kr)
+        if not rows:
+            print("No saved sign-ins. Add one with: openapply creds set")
+        for site, email in rows:
+            print(f"{site}: {email} (password saved)")
+        import importlib
+        kr_mod = kr or importlib.import_module("keyring")
+        print("Inbox app password: " + ("saved" if kr_mod.get_password(creds.SERVICE, "mail:password") else "not saved"))
+        return
+    if args.action == "delete":
+        site = creds.check_site(args.site)
+        print(f"Deleted the {site} sign-in." if creds.delete(site, kr) else f"No {site} sign-in was saved.")
+        return
+    if args.action == "mail":
+        import importlib
+        kr_mod = kr or importlib.import_module("keyring")
+        pw = secret("Gmail app password (16 letters, not your Google password): ").replace(" ", "")
+        if not pw:
+            print("Nothing saved.")
+            return
+        kr_mod.set_password(creds.SERVICE, "mail:password", pw)
+        print("Saved in Keychain. Set tracker.username in config.yaml to that Gmail address.")
+        return
+    site = creds.check_site(args.site)
+    email = ask(f"Email for {site} sign-ins: ").strip()
+    pw = secret("Password (not shown): ")
+    if pw != secret("Same password again: "):
+        print("The two passwords didn't match. Nothing saved.")
+        return
+    creds.save(site, email, pw, kr)
+    print(f"Saved the {site} sign-in in Keychain. The agent uses it only on application sites' own sign-in pages.")
+
+
 def cmd_mark(args):
     cfg, db = _ctx(args)
     uid = _resolve(db, args.id)
@@ -497,6 +543,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--agent", action="store_true",
                    help="let the AI agent fill the whole form, page by page (stops before Submit)")
     s.set_defaults(fn=cmd_apply)
+    s = sub.add_parser("creds", help="save your job-site login (and inbox app password) in Keychain")
+    s.add_argument("action", choices=["set", "show", "delete", "mail"])
+    s.add_argument("--site", default="default",
+                   help="default, an application site (workday, greenhouse...) or a host; one login each")
+    s.set_defaults(fn=cmd_creds)
     s = sub.add_parser("mark", help="set an application's status by hand")
     s.add_argument("id")
     s.add_argument("status", choices=STATUSES)

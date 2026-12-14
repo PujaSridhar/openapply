@@ -15,7 +15,6 @@ import email
 import hashlib
 import imaplib
 import mailbox
-import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -202,11 +201,12 @@ def parse_message(raw: bytes | email.message.Message) -> Mail:
 
 
 def read_imap(cfg_tracker: dict, log=print) -> list[Mail]:
-    password = os.environ.get(cfg_tracker.get("password_env") or "OPENAPPLY_IMAP_PASSWORD", "")
+    from .mailcode import imap_password
+    password = imap_password(cfg_tracker)  # the environment variable, else Keychain (openapply creds mail)
     user = cfg_tracker.get("username")
     if not user or not password:
-        raise RuntimeError("Set tracker.username in config.yaml and the app password in the "
-                           f"{cfg_tracker.get('password_env')} environment variable.")
+        raise RuntimeError("Set tracker.username in config.yaml and save the app password with "
+                           f"`openapply creds mail` (or the {cfg_tracker.get('password_env')} environment variable).")
     since = (datetime.now() - timedelta(days=int(cfg_tracker.get("lookback_days") or 30))).strftime("%d-%b-%Y")
     mails: list[Mail] = []
     conn = imaplib.IMAP4_SSL(cfg_tracker.get("imap_host", "imap.gmail.com"), int(cfg_tracker.get("imap_port") or 993))

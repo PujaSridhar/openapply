@@ -17,7 +17,10 @@ How one application goes:
 
 Hard limits, enforced here in code rather than left to the model:
 - never presses Submit (or Apply / Send / Finish / Confirm on a form page);
-- never signs in, creates an account or types a password: it pauses and you do it;
+- types a password only through SignIn: your saved login (Keychain), only on an
+  application site's own top-level sign-in page, once per site; never presses
+  Create Account; human checks and phone/app codes stop for you. Sign-in codes come
+  from your inbox only under the checks in mailcode.py;
 - never ticks or unticks a checkbox (terms, consent, declarations, opt-ins);
 - never answers demographic / EEO / disability / veteran / age / criminal-history
   questions, signatures, IDs or dates of birth: those fields are never even sent
@@ -412,7 +415,7 @@ def _snap_signature(snap: dict) -> str:
 
 def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Path | None, model: AgentModel | None,
               db, track: str, years: float = 0, location: str = "", extra_skills: dict | None = None,
-              max_pages: int = 12, log=print, wants_next=None) -> Result:
+              max_pages: int = 12, log=print, wants_next=None, signer=None) -> Result:
     """Drive one application. `page` is a BrowserPage (or a fake one in tests).
 
     `wants_next` (optional) returns True when another Apply is waiting; the last "Ready for you"
@@ -423,8 +426,14 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
     for _ in range(max_pages):
         snap = page.scan()
         if page_state(snap) == "sign_in":
-            log("This site wants you to sign in or make an account. That's yours to do.")
-            choice = page.pause("Sign in or create your account here yourself (OpenApply never does that). "
+            why = ""
+            if signer is not None:  # your saved sign-in, on an application site's own page
+                done, why = signer(page)
+                if done == "done":
+                    page.settle()
+                    continue
+            log("  this sign-in step is yours" + (f": {why}" if why else ""))
+            choice = page.pause((why + " " if why else "") + "Sign in or create your account here yourself. "
                                 "When the application form shows, press Continue.", ["Continue", "Stop"])
             if choice != "Continue":
                 res.outcome = "stopped"
@@ -572,7 +581,7 @@ SCAN_JS = r"""
       continue;
     }
     const f = {ref: tag(el), tag: el.tagName.toLowerCase(), type, label: labelOf(el), required,
-               value: type === 'file' ? '' : (el.value || '')};
+               value: (type === 'file' || type === 'password') ? '' : (el.value || '')};
     if (type === 'select') { f.options = Array.from(el.options).map(o => clean(o.text));
                              f.value = el.selectedIndex > 0 ? clean(el.options[el.selectedIndex].text) : ''; }
     if (type === 'checkbox') f.value = el.checked ? 'on' : '';
@@ -1070,6 +1079,186 @@ class AgentBrowser:
         return False
 
 
+SIGN_IN_BUTTON = re.compile(r"^\s*(sign in|log ?in|continue|next|verify|submit code)\s*$", re.I)
+SWITCH_TO_SIGN_IN = re.compile(r"^\s*(sign in|log ?in|already have an account\??( sign in)?)\s*$", re.I)
+CODE_PAGE = re.compile(r"verification code|enter (the |your )?(code|otp|passcode)|one[- ]time (pass)?code|"
+                       r"verify your (email|account)|(sent|emailed) (you )?(a|an|the) (code|link|verification)|"
+                       r"check your (email|inbox)", re.I)
+TWO_FACTOR = re.compile(r"authenticator app|two[- ]factor|\b2fa\b|security key|passkey|text message|\bsms\b", re.I)
+BAD_LOGIN = re.compile(r"wrong|incorrect|invalid|doesn.t match|not recogni[sz]ed|locked|too many", re.I)
+EMAIL_BOX = ("input[type=email]:visible, input[autocomplete=username]:visible, input[autocomplete=email]:visible, "
+             "input[name*=email i]:visible, input[id*=email i]:visible")
+CODE_BOX = ("input[autocomplete=one-time-code]:visible, input[name*=code i]:visible, input[id*=code i]:visible, "
+            "input[name*=otp i]:visible, input[inputmode=numeric]:visible")
+
+
+class SignIn:
+    """Signs in with your saved login (openapply creds set), only on an application site's own page.
+
+    It types only into the top page (never an iframe or pop-up from another site), checks the page's
+    real host just before typing, tries the password once per site per application, and never
+    creates an account unless agent.sign_in.create_accounts is on (and even then the terms box and
+    the Create Account press stay yours). Human checks, two-step codes from an app or a text, and
+    anything unexpected come back to you. The password is never logged or shown."""
+
+    def __init__(self, cfg, log=print, lookup=None):
+        opts = cfg.agent.get("sign_in") or {}
+        self.on = opts.get("use_saved_login", True) is not False
+        self.create = bool(opts.get("create_accounts"))
+        self.extra = list(opts.get("extra_hosts") or [])
+        self.mail = cfg.tracker if opts.get("codes_from_email", True) is not False else None
+        self.log = log
+        self.lookup = lookup
+        self.tried: set[str] = set()
+        self._login = None
+
+    def __call__(self, bp) -> tuple[str, str]:
+        if not self.on:
+            return "her", ""
+        try:
+            return self._run(bp.page)
+        except Exception as e:
+            from .creds import redact
+            self.log("  sign-in stopped: " + redact(str(e).splitlines()[0][:160] if str(e) else type(e).__name__,
+                                                    self._login))
+            return "her", "I couldn't finish signing in."
+
+    @staticmethod
+    def _text(frame) -> str:
+        try:
+            return frame.evaluate("() => document.body ? document.body.innerText.slice(0, 4000) : ''")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _first(frame, selector):
+        loc = frame.locator(selector)
+        return loc.first if loc.count() else None
+
+    @staticmethod
+    def _press(frame, pattern) -> bool:
+        for role in ("button", "link"):
+            loc = frame.get_by_role(role, name=pattern)
+            for i in range(min(loc.count(), 5)):
+                el = loc.nth(i)
+                if el.is_visible():
+                    el.click()
+                    return True
+        sub = frame.locator("input[type=submit]:visible")
+        for i in range(min(sub.count(), 3)):
+            if pattern.match(sub.nth(i).get_attribute("value") or ""):
+                sub.nth(i).click()
+                return True
+        return False
+
+    def _settle(self, pg):
+        try:
+            pg.wait_for_load_state("domcontentloaded", timeout=10000)
+        except Exception:
+            pass
+        pg.wait_for_timeout(2500)
+
+    def _run(self, pg) -> tuple[str, str]:
+        from .creds import host_of, login_for
+        url = pg.url
+        host = host_of(url)
+        login = (self.lookup or login_for)(url, self.extra)
+        self._login = login
+        if login is None:
+            return "her", ""
+        frame = pg.main_frame  # the site's own top page only
+        pw = frame.locator("input[type=password]:visible")
+        if pw.count() >= 2 and not self.create and self._press(frame, SWITCH_TO_SIGN_IN):
+            self._settle(pg)  # Workday opens on "Create Account"; its Sign In switches the form
+            pw = frame.locator("input[type=password]:visible")
+        n = pw.count()
+        if n >= 2:
+            if not self.create:
+                return "her", ("This site wants a new account, and creating accounts is off "
+                               "(agent.sign_in.create_accounts in config.yaml).")
+            if n != 2 or host_of(pg.url) != host:
+                return "her", ""
+            box = self._first(frame, EMAIL_BOX)
+            if box is None:
+                return "her", ""
+            box.fill(login.email)
+            pw.nth(0).fill(login.password)
+            pw.nth(1).fill(login.password)
+            self.log(f"  filled the create-account form on {host}")
+            return "her", ("I filled the create-account form with your saved email and password. Tick the "
+                           "terms box if you agree to it and press Create Account yourself.")
+        if host in self.tried:
+            return "her", "Your saved password didn't get past this page once already."
+        box = self._first(frame, EMAIL_BOX)
+        if n == 0:  # email first, password on the next step
+            if box is None:
+                return "her", ""
+            box.fill(login.email)
+            asked = datetime.now(timezone.utc)
+            if not self._press(frame, SIGN_IN_BUTTON):
+                return "her", ""
+            self._settle(pg)
+            pw = frame.locator("input[type=password]:visible")
+            if not pw.count():
+                if CODE_PAGE.search(self._text(frame)) and not TWO_FACTOR.search(self._text(frame)):
+                    return self._code(pg, host, asked)
+                return "her", ""
+            box = self._first(frame, EMAIL_BOX)
+        if box is not None and (box.input_value() or "").strip().lower() != login.email.lower():
+            box.fill(login.email)
+        if host_of(pg.url) != host:  # the page moved somewhere else: don't type
+            return "her", ""
+        self.tried.add(host)
+        pw.first.fill(login.password)
+        asked = datetime.now(timezone.utc)
+        if not self._press(frame, SIGN_IN_BUTTON):
+            pw.first.fill("")
+            return "her", ""
+        self._settle(pg)
+        text = self._text(pg.main_frame)
+        still = pg.main_frame.locator("input[type=password]:visible").count() > 0
+        if still and BAD_LOGIN.search(text):
+            return "her", f"Your saved password didn't work on {host}."
+        if TWO_FACTOR.search(text):
+            return "her", "This site wants a second sign-in step from your phone or an app."
+        if CODE_PAGE.search(text):
+            return self._code(pg, host, asked)
+        if still:
+            return "her", "Signing in didn't finish (there may be an \"I'm not a robot\" check)."
+        self.log(f"  signed in to {host}")
+        return "done", ""
+
+    def _code(self, pg, host, asked) -> tuple[str, str]:
+        from .creds import host_of
+        from .mailcode import mail_ready, wait_for_code
+        if not self.mail or not mail_ready(self.mail):
+            return "her", "The site sent a code to your email; enter it here."
+        self.log(f"  waiting for {host}'s sign-in email")
+        found = wait_for_code(self.mail, pg.url, asked, self.extra)
+        if found.kind == "none":
+            return "her", f"The site sent a code, but {found.why}; enter it here."
+        if host_of(pg.url) != host:
+            return "her", ""
+        if found.kind == "link":
+            pg.goto(found.value, wait_until="domcontentloaded")
+            self.log(f"  opened the sign-in link from {found.domain}")
+            return "done", ""
+        frame = pg.main_frame
+        box = self._first(frame, CODE_BOX)
+        if box is None:
+            boxes = frame.locator("input[type=text]:visible, input[type=tel]:visible, input[type=number]:visible, "
+                                  "input:not([type]):visible")
+            if boxes.count() != 1:
+                return "her", "The code came in, but I couldn't tell which box it goes in; enter it from your email."
+            box = boxes.first
+        box.click()
+        box.press_sequentially(found.value, delay=60)  # also works for one-box-per-digit inputs
+        self._press(frame, SIGN_IN_BUTTON)
+        self._settle(pg)
+        self.log(f"  got code from {found.domain}")
+        return "done", ""
+
+
 def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answers: dict, log=print) -> Result:
     """Open one job's form in a new tab of the agent's browser and fill it."""
     model = AgentModel(cfg, db)
@@ -1090,7 +1279,8 @@ def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answer
                      model=model, db=db, track=track["name"],
                      years=float(cfg.profile.get("years_experience") or 0),
                      location=cfg.profile.get("location", ""), extra_skills=cfg.search.get("extra_skills"),
-                     max_pages=int(cfg.agent.get("max_pages") or 12), log=log, wants_next=browser.wants_next)
+                     max_pages=int(cfg.agent.get("max_pages") or 12), log=log, wants_next=browser.wants_next,
+                     signer=SignIn(cfg, log))
 
 
 def write_log(result: Result, out_dir: Path) -> Path:
