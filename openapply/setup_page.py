@@ -26,7 +26,8 @@ SERVICE = "openapply"
 MAX_RESUME = 10 * 1024 * 1024
 PROFILE_KEYS = [("name", "Full name", ""), ("email", "Email", ""), ("phone", "Phone", "with country code"),
                 ("location", "Where you live", "City, Country"), ("linkedin", "LinkedIn", "full link"),
-                ("github", "GitHub", "full link, optional"), ("website", "Website", "optional")]
+                ("github", "GitHub", "full link, optional"), ("website", "Website", "optional"),
+                ("current_company", "Current company", "optional"), ("current_title", "Current job title", "optional")]
 FACT_KEYS = [("work_authorization", "Work authorization", "as you'd answer it on a form"),
              ("needs_sponsorship", "Do you need visa sponsorship?", "Yes / No"),
              ("notice_period", "Notice period", "e.g. Immediately, 30 days"),

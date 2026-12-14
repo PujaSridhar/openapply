@@ -93,3 +93,25 @@ def test_a_crash_is_one_line_plus_a_log(tmp_path, monkeypatch):
         cli.main([])
     assert "Something went wrong" in str(e.value) and "errors.log" in str(e.value)
     assert "RuntimeError" in (tmp_path / "data" / "errors.log").read_text()
+
+
+def test_left_list_drops_repeats_and_groups_tick_boxes():
+    from openapply.selftest import sort_left
+    left = [
+        {"label": "AI Policy for Application*", "reason": "personal, legal or consent question, yours to answer", "required": True, "ftype": "select"},
+        {"label": "AI Policy for Application*", "reason": "personal, legal or consent question, yours to answer", "required": True, "ftype": "text"},
+        {"label": "Why do you want to work here?*", "reason": "no model set up", "required": True, "ftype": "textarea"},
+        {"label": "Why do you want to work here?*", "reason": "no model set up", "required": True, "ftype": "text"},
+        {"label": "English", "reason": "boxes are yours to tick", "required": True, "ftype": "checkbox"},
+        {"label": "Spanish", "reason": "boxes are yours to tick", "required": True, "ftype": "checkbox"},
+        {"label": "Middle name", "reason": "no model set up", "required": False, "ftype": "text"},
+    ]
+    gaps, yours = sort_left(left)
+    assert gaps == ["Why do you want to work here?* (no model set up)"]
+    assert len(yours) == 2 and yours[1].startswith("2 required tick boxes: English; Spanish")
+
+
+def test_only_left_for_you_counts_as_ok():
+    from openapply.selftest import verdict
+    row = {"error": "", "sign_in": False, "form": True, "filled": 5, "left_required": [], "left_yours": ["x"]}
+    assert verdict(row) == "OK"

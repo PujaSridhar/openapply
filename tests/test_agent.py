@@ -609,3 +609,46 @@ def test_mark_finds_a_job_by_words(setup, capsys):
     with pytest.raises(SystemExit):
         _resolve(db, "notion")
     assert a.dedupe_key[:7] in capsys.readouterr().out
+
+
+def test_more_questions_answer_from_the_profile():
+    from openapply.apply import map_label, values_for
+    assert map_label("Country*") == "country"
+    assert map_label("Company name*") == "current_company"
+    assert map_label("Title*") == "current_title"
+    assert map_label("When can you start a new role?") == "notice_period"
+    assert map_label("Are you at least 18 years of age?*") is None  # a statement about you: yours
+    assert map_label("AI Policy for Application*") is None
+    vals = values_for({"location": "Bengaluru, Karnataka, India", "current_company": "Acme"}, {})
+    assert vals["country"] == "India" and vals["current_company"] == "Acme"
+
+
+def test_city_list_that_only_knows_the_old_name():
+    from openapply.agent import BrowserPage
+
+    class Loc:
+        def __init__(self, pg): self.pg = pg
+        @property
+        def first(self): return self
+        def evaluate(self, js): return True
+        def fill(self, v): self.pg.typed = v
+        def press_sequentially(self, v, delay=0): self.pg.typed = v
+
+    class Pg:
+        typed = ""
+        def on(self, *a): pass
+        def set_default_timeout(self, ms): self.timeout = ms
+        def set_default_navigation_timeout(self, ms): pass
+
+    pg = Pg()
+    bp = BrowserPage(pg)
+    assert pg.timeout == BrowserPage.ACTION_MS
+    bp._loc = lambda ref: Loc(pg)
+    tried = []
+
+    def pick(ref, value):
+        tried.append(pg.typed)
+        return pg.typed == "Bangalore"  # the list matches only the old name
+    bp._pick_from_list = pick
+    assert bp.fill("f0-1", "Bengaluru, Karnataka, India", label="Location (City)") is True
+    assert tried == ["Bengaluru", "Bangalore"]

@@ -23,8 +23,14 @@ TEST_VALUES = {
     "first_name": "Test", "last_name": "Applicant", "name": "Test Applicant",
     "email": "test.applicant@example.com", "phone": "5550100100",
     "linkedin": "https://www.linkedin.com/in/example", "github": "https://github.com/example",
-    "website": "https://example.com", "current_location": "Bengaluru, Karnataka, India",
+    "website": "https://example.com", "current_location": "Bengaluru, Karnataka, India", "country": "India",
+    "current_company": "Example Corp", "current_title": "Software Engineer",
+    # made-up answers to the usual questions, so the test shows whether each kind of box takes one
+    "notice_period": "2 weeks", "work_authorization": "Yes", "needs_sponsorship": "No",
+    "willing_to_relocate": "Yes", "how_did_you_hear": "Company careers page",
 }
+# Left for you by design (legal, consent, identity questions, tick boxes): never counted as a failure.
+YOURS = re.compile(r"yours to|self-identification", re.I)
 
 FAMILIES = [  # (name, test on the form url's host)
     ("workday", re.compile(r"myworkday(jobs|site)\.com$")),
@@ -111,7 +117,7 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dic
     url = form_url(job, cfg.sources.get("greenhouse"))
     row = {"company": job.company, "title": job.title, "site": family(url),
            "host": urlparse(url).hostname or "", "form": False, "sign_in": False, "filled": 0, "left": 0,
-           "left_required": [], "model_calls": 0, "error": "", "seconds": 0}
+           "left_required": [], "left_yours": [], "model_calls": 0, "error": "", "seconds": 0}
     t0 = time.time()
     pg = None
     try:
@@ -122,7 +128,7 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dic
         res = Result()
         try:
             run_agent(page, job, values=dict(TEST_VALUES), facts={}, resume=Resume(text=""),
-                      resume_upload=Path("resume.pdf"), model=model, db=db, track="selftest",
+                      resume_upload=_test_resume(cfg.data_dir), model=model, db=db, track="selftest",
                       max_pages=1, log=lambda *a: None, result=res)
         except Stop:
             pass
@@ -131,7 +137,9 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dic
         for p in res.pages:
             row["filled"] += len(p["filled"])
             row["left"] += len(p["left"])
-            row["left_required"] += [f"{s['label'][:70]} ({s['reason']})" for s in p["left"] if s.get("required")]
+            lr, ly = sort_left(p["left"])
+            row["left_required"] += lr
+            row["left_yours"] += ly
         row["model_calls"] = res.model_calls
         if not row["form"] and not row["sign_in"]:
             row["note"] = "no form found on the page"
@@ -148,6 +156,37 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dic
         except Exception:
             pass
     return row
+
+
+def _test_resume(data_dir: Path) -> Path:
+    """A stand-in file so resume boxes count as answered. The self-test never uploads anything."""
+    path = Path(data_dir) / "selftest-resume.pdf"
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"%PDF-1.4\n% OpenApply self-test stand-in, never uploaded\n")
+    return path
+
+
+def sort_left(left: list[dict]) -> tuple[list[str], list[str]]:
+    """Required fields left empty: (ones the tool should have answered, ones that are yours by design).
+    The same question is listed once, and tick boxes are grouped into one line."""
+    gaps, yours, boxes, seen = [], [], [], set()
+    for s in left:
+        if not s.get("required"):
+            continue
+        label = re.sub(r"\s+", " ", s.get("label") or "").strip()
+        key = (label.lower().rstrip(" *"), s.get("reason"))
+        if key in seen:
+            continue
+        seen.add(key)
+        if s.get("ftype") == "checkbox":
+            boxes.append(label[:40])
+            continue
+        (yours if YOURS.search(s.get("reason") or "") else gaps).append(f"{label[:70]} ({s.get('reason')})")
+    if boxes:
+        more = "…" if len(boxes) > 6 else ""
+        yours.append(f"{len(boxes)} required tick box{'es' if len(boxes) > 1 else ''}: {'; '.join(boxes[:6])}{more}")
+    return gaps, yours
 
 
 def verdict(row: dict) -> str:
@@ -174,8 +213,10 @@ def report(rows: list[dict]) -> str:
         out.append(f"    form {'yes' if r['form'] else 'no'}, filled {r['filled']}, left {r['left']}, "
                    f"sign-in first {'yes' if r['sign_in'] else 'no'}, model calls {r['model_calls']}, "
                    f"{r['seconds']}s")
-        for q in r["left_required"][:8]:
+        for q in r["left_required"][:10]:
             out.append(f"    left (required): {q}")
+        for q in r.get("left_yours", [])[:6]:
+            out.append(f"    yours by design: {q}")
         if r.get("stopped_at"):
             out.append(f"    stopped at: {r['stopped_at']}")
         if r.get("note"):

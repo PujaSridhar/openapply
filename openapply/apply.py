@@ -28,7 +28,8 @@ FILL = "[fill in]"
 NEVER = re.compile(
     r"gender|\bsex\b|pronoun|\brace\b|ethnic|hispanic|latin|veteran|disabilit|sexual orientation|transgender|"
     r"agree|consent|terms|privacy|acknowledg|certif|attest|declar|signature|sign here|e-?sign|"
-    r"date of birth|birth ?date|\bdob\b|\bage\b|social security|\bssn\b|aadhaar|\bpan\b|passport|national id|"
+    r"date of birth|birth ?date|\bdob\b|\bage\b|at least 1[89]|over (the age of )?1[89]|of legal age|"
+    r"arbitration|ai policy|social security|\bssn\b|aadhaar|\bpan\b|passport|national id|"
     r"password|captcha|criminal|convict",
     re.I,
 )
@@ -56,6 +57,9 @@ LABEL_RULES: list[tuple[str, str]] = [
     (r"tell us about yourself|about you|introduce yourself|summary", "about_you"),
     (r"project", "project"),
     (r"current location|where are you (based|located)|^location|^city", "current_location"),
+    (r"^\s*country( of residence)?\s*\*?\s*$|which country do you (live|reside)|country you (live|reside)", "country"),
+    (r"current (company|employer)|^\s*(company|employer)( name)?\s*\*?\s*$|most recent (company|employer)", "current_company"),
+    (r"current (job )?(title|role|position)|^\s*(job )?title\s*\*?\s*$|most recent (job )?title", "current_title"),
 ]
 
 
@@ -74,11 +78,14 @@ def map_label(label: str, field_type: str = "text") -> str | None:
 
 def values_for(profile: dict, answers: dict) -> dict[str, str]:
     vals = {k: str(v) for k, v in answers.items() if v and FILL not in str(v)}
-    for key in ("first_name", "last_name", "name", "email", "phone", "linkedin", "github", "website"):
+    for key in ("first_name", "last_name", "name", "email", "phone", "linkedin", "github", "website",
+                "current_company", "current_title"):
         if profile.get(key):
             vals[key] = str(profile[key])
     if profile.get("location") and "current_location" not in vals:
         vals["current_location"] = profile["location"]
+    if profile.get("location") and "country" not in vals and "," in str(profile["location"]):
+        vals["country"] = str(profile["location"]).rsplit(",", 1)[1].strip()  # "Bengaluru, India" -> "India"
     return vals
 
 

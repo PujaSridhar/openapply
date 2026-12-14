@@ -213,7 +213,8 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
         key = map_label(label, "text" if ftype in CHOICE_TYPES else ftype)
         value = values.get(key) if key else None
         source = "facts" if key and key not in ("first_name", "last_name", "name", "email", "phone",
-                                                "linkedin", "github", "website") else "profile"
+                                                "linkedin", "github", "website", "country", "current_company",
+                                                "current_title") else "profile"
         if value is None:
             value, source = saved.get((label_key(label), options_key(f))), "saved"
         if value:
@@ -619,6 +620,10 @@ SCAN_JS = r"""
     if (el.tagName === 'INPUT' && el.getAttribute('role') === 'combobox') type = 'combobox';  // searchable dropdowns
     if (['hidden', 'submit', 'button', 'image', 'reset'].includes(type)) continue;
     if (type !== 'file' && !vis(el)) continue;
+    // A see-through stand-in that custom dropdowns keep next to the real box (react-select's
+    // "required" input, for example): not a question of its own, so it isn't listed twice.
+    if (type !== 'file' && (el.getAttribute('aria-hidden') === 'true' ||
+        (el.tabIndex === -1 && parseFloat(getComputedStyle(el).opacity) === 0))) continue;
     const required = el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(labelOf(el));
     if (type === 'radio') {
       const name = el.name || ('radio-' + n);
@@ -718,6 +723,10 @@ def _words(text: str) -> list[str]:
     return out
 
 
+OTHER_NAME = {new: old for old, new in ALIASES.items() if " " not in new and len(old) > 3}
+LOADING = re.compile(r"^\s*(loading|searching)\b|^\s*$", re.I)
+
+
 def suggestion_query(value: str) -> str:
     """What to type into a search-as-you-type box: the first part ("Bengaluru" of "Bengaluru, India")."""
     return (value or "").split(",")[0].strip()[:40]
@@ -747,12 +756,22 @@ class BrowserPage:
     for example), so every scan looks at the page and all of its frames.
     """
 
+    ACTION_MS = 6000  # a box that won't take a click or text in 6 s isn't going to; don't wait the default 30 s
+
     def __init__(self, page):
         self.page = page
         self.frames: dict = {}
         self.popups: list = []
+        self._timeouts(page)
         try:
             page.on("popup", self.popups.append)  # a site may open its next step in a new tab
+        except Exception:
+            pass
+
+    def _timeouts(self, page):
+        try:
+            page.set_default_timeout(self.ACTION_MS)
+            page.set_default_navigation_timeout(45000)
         except Exception:
             pass
 
@@ -761,6 +780,7 @@ class BrowserPage:
         for p in reversed(self.popups):
             if not p.is_closed():
                 self.page, self.frames, self.popups = p, {}, []
+                self._timeouts(p)
                 try:
                     p.on("popup", self.popups.append)
                 except Exception:
@@ -808,6 +828,11 @@ class BrowserPage:
             loc.fill("")
             loc.press_sequentially(suggestion_query(value), delay=40)
             picked = self._pick_from_list(ref, value)
+            other = OTHER_NAME.get(suggestion_query(value).lower())
+            if picked is False and other:  # "Bengaluru" found nothing: some lists only know "Bangalore"
+                loc.fill("")
+                loc.press_sequentially(other.title(), delay=40)
+                picked = self._pick_from_list(ref, value)
             if picked is None:  # no suggestions showed: plain text it is
                 loc.fill(value)
                 return True
@@ -817,12 +842,14 @@ class BrowserPage:
 
     def _visible_options(self, ref):
         for frame in (self._frame(ref), self.page.main_frame):  # lists often render outside an iframe
-            opts = frame.locator("[role=option]:visible, [role=listbox] li:visible")
+            opts = frame.locator("[role=option]:visible, [role=listbox] li:visible, "
+                                 "[id^=react-select][id*=-option-]:visible, .select__option:visible, "
+                                 ".pac-container .pac-item:visible")
             if opts.count():
                 return opts
         return None
 
-    def _pick_from_list(self, ref, value, wait_ms: int = 3000):
+    def _pick_from_list(self, ref, value, wait_ms: int = 5000):
         """Click the suggestion that matches. None: no list showed. False: a list showed, nothing matched."""
         opts = None
         for _ in range(max(1, wait_ms // 250)):
@@ -832,8 +859,12 @@ class BrowserPage:
             self.page.wait_for_timeout(250)
         if opts is None:
             return None
-        self.page.wait_for_timeout(300)  # let the list finish updating to what was typed
-        texts = [t.strip() for t in opts.all_inner_texts()[:30]]
+        texts = []
+        for _ in range(8):  # let the list finish updating to what was typed ("Loading…" first, on some sites)
+            self.page.wait_for_timeout(300)
+            texts = [t.strip() for t in opts.all_inner_texts()[:30]]
+            if texts and not all(LOADING.search(t) for t in texts):
+                break
         i = pick_suggestion(texts, value)
         if i is None:
             self.page.keyboard.press("Escape")
