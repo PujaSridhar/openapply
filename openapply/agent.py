@@ -44,7 +44,7 @@ from pathlib import Path
 
 
 from .apply import FILL, NEVER, map_label, values_for
-from .config import LLM_PRESETS, ConfigError
+from .config import LLM_PRESETS, ConfigError, api_key
 from .llm import LLM, LLMError
 from .models import norm
 from .tailor import honesty_check
@@ -353,9 +353,9 @@ class AgentModel:
                 continue
             base, model, key_env = LLM_PRESETS[name]
             model = (a.get("models") or {}).get(name) or AGENT_MODELS.get(name) or model
-            key = os.environ.get(key_env, "") if key_env else ""
+            key = api_key(key_env)
             if key_env and not key:
-                self.problems.append(f"{name}: set the {key_env} environment variable")
+                self.problems.append(f"{name}: save its key on the dashboard's Setup page (or set {key_env})")
                 continue
             self.clients.append((name, LLM({"base_url": base, "model": model, "api_key": key, "max_calls": 10_000,
                                             "temperature": 0.1}, db, session)))

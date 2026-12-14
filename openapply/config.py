@@ -103,6 +103,22 @@ class ConfigError(ValueError):
     pass
 
 
+def api_key(env_name: str) -> str:
+    """A model's API key: the environment variable if set, else the one saved on the Setup page
+    (kept in your computer's password store, never in config.yaml)."""
+    if not env_name:
+        return ""
+    if os.environ.get(env_name):
+        return os.environ[env_name]
+    if os.environ.get("OPENAPPLY_NO_KEYRING"):
+        return ""
+    try:
+        import keyring
+        return keyring.get_password("openapply", f"key:{env_name}") or ""
+    except Exception:
+        return ""
+
+
 def _merge(base: dict, override: dict) -> dict:
     out = copy.deepcopy(base)
     for key, value in (override or {}).items():
@@ -215,14 +231,15 @@ class Config:
         key_env = llm.get("api_key_env") or key_env
         if not base or not model:
             raise ConfigError(f"llm.provider '{provider}' needs llm.base_url and llm.model")
-        api_key = os.environ.get(key_env, "") if key_env else ""
-        if key_env and not api_key and provider != "ollama":
-            raise ConfigError(f"Set the {key_env} environment variable for llm.provider '{provider}'")
+        key = api_key(key_env) if key_env else ""
+        if key_env and not key and provider != "ollama":
+            raise ConfigError(f"Save your {provider} key on the Setup page (or set {key_env}) for llm.provider "
+                              f"'{provider}'")
         return {
             "provider": provider,
             "base_url": base.rstrip("/"),
             "model": model,
-            "api_key": api_key,
+            "api_key": key,
             "max_calls": int(llm.get("max_calls_per_run") or 40),
             "temperature": float(llm.get("temperature") or 0.2),
         }

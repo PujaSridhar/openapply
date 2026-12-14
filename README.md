@@ -60,7 +60,32 @@ built around the opposite choices:
    follow-ups due), best new matches, all applications, response rate, and why
    jobs were filtered out.
 
-## Setup (about 10 minutes)
+## Quick start (Mac or Linux)
+
+Paste this into Terminal once:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/PujaSridhar/openapply/main/install.sh | bash
+```
+
+(Prefer to read it first? Download `install.sh`, look it over, then run `bash install.sh`.)
+
+It puts OpenApply in `~/openapply` with its own Python environment and browser, adds an
+**OpenApply** launcher to your Desktop, and opens the dashboard's **Setup** page. There you:
+
+1. **Upload your resume** (PDF). Its text is used for matching, the PDF is attached to forms, and
+   the name, email, phone and links in it fill your details for you to check.
+2. **Fill in About you**: contact details and the facts forms ask (work authorization, notice
+   period, salary). They're copied word for word, never made up.
+3. **Save a model key** (optional, Gemini's is free), a **job-site sign-in** and a **Gmail app
+   password** (both optional). These go into your computer's password store (Keychain on a Mac),
+   never into a file, and are never shown again.
+4. Open **Filters** to pick roles, places and companies, then press **Find jobs** on the dashboard.
+
+After that it's double-click OpenApply, press Find jobs, press Apply. Run the install command again
+any time to update; your settings, resume and job list stay.
+
+## Setup by hand (about 10 minutes)
 
 Needs Python 3.10+.
 
@@ -78,7 +103,7 @@ it fits whoever you are. Then:
    bullet under `## Experience` and `## Projects` headings (best results), or
    drop in `profile/resume.pdf`. Put the PDF you want attached to forms at
    the path in `profile.resume_upload`.
-2. **About you.** Open `config.yaml` and fill in the `profile` section: your
+2. **About you.** Fill in the dashboard's **Setup** page, or open `config.yaml` and fill in the `profile` section: your
    name and contact details, and the `facts` OpenApply copies word for word
    into form answers (work authorization, notice period, salary). Anything you
    leave as `[fill in]` stays blank in drafts for you to answer yourself.

@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 
 import yaml
 
-from .config import LLM_PRESETS, Config, ConfigError
+from .config import LLM_PRESETS, Config, ConfigError, api_key
 from .filters import COUNTRY_ALIASES
 from .report import CSS, gather, render_html
 from .sources.sites import LABELS as SITE_LABELS
@@ -47,7 +47,7 @@ STARTER_BOARDS: dict[str, list] = {
 EXTRA_CSS = """
 form section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:12px 0}
 form h2{margin:0 0 4px}label{display:block;font-weight:500;margin:12px 0 4px}.hint{font-size:13px;color:var(--muted);font-weight:400}
-textarea,input[type=text],input[type=number],select{width:100%;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg)}
+textarea,input[type=text],input[type=number],input[type=password],select{width:100%;font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg)}
 textarea{min-height:84px}input[type=number]{max-width:140px}.check{display:flex;gap:8px;align-items:center;font-weight:400;margin:8px 0}
 .check input{width:auto}.row{display:grid;grid-template-columns:1.1fr 1.6fr .7fr .7fr 1fr;gap:8px;align-items:end;margin:8px 0}
 .row label{margin:0;font-size:13px}.row.trk{grid-template-columns:.8fr 1.4fr 1.2fr 2fr}
@@ -239,7 +239,7 @@ def _section_span(text: str, key: str) -> tuple[int, int] | None:
     return m.start(), (nxt.start() if nxt else len(text))
 
 
-def save_config(path: Path, new: dict[str, Any]) -> Path:
+def save_config(path: Path, new: dict[str, Any], keys=("search", "sources", "tracks")) -> Path:
     """Write the new search/sources sections, keeping the rest of the file and its comments.
 
     Validates first, so a bad form never leaves a broken config. Returns the backup path.
@@ -248,7 +248,7 @@ def save_config(path: Path, new: dict[str, Any]) -> Path:
     text = path.read_text(encoding="utf-8")
     backup = path.with_name(path.name + ".bak")
     shutil.copyfile(path, backup)
-    for key in ("search", "sources", "tracks"):
+    for key in keys:
         if key not in new:
             continue
         dumped = yaml.safe_dump({key: new[key]}, sort_keys=False, allow_unicode=True, width=1000)
@@ -268,7 +268,8 @@ def save_config(path: Path, new: dict[str, Any]) -> Path:
 
 def _page(title: str, body: str, active: str) -> str:
     nav = "".join(f"<a href='{href}' class='{'on' if key == active else ''}'>{label}</a>"
-                  for key, href, label in (("dash", "/", "Dashboard"), ("filters", "/settings", "Filters")))
+                  for key, href, label in (("dash", "/", "Dashboard"), ("filters", "/settings", "Filters"),
+                                                ("setup", "/setup", "Setup")))
     return (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' "
             f"content='width=device-width,initial-scale=1'><title>{_e(title)}</title>"
             f"<style>{CSS}{EXTRA_CSS}</style></head><body><main><nav>{nav}</nav>{body}</main></body></html>")
@@ -429,7 +430,7 @@ def start_agent(config_path: Path, ref: str, popen=None) -> str:
     if not uid:
         return "nojob"
     providers = [str(p).lower() for p in cfg.agent.get("providers") or []]
-    has_model = any(p == "ollama" or os.environ.get(LLM_PRESETS[p][2] or "_") for p in providers if p in LLM_PRESETS)
+    has_model = any(p == "ollama" or api_key(LLM_PRESETS[p][2]) for p in providers if p in LLM_PRESETS)
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     log = open(cfg.data_dir / "agent.log", "a", encoding="utf-8")
     # -u: lines reach agent.log as they happen. New session: Ctrl+C on the dashboard doesn't kill the agent.
@@ -464,6 +465,71 @@ def mark_applied(config_path: Path, ref: str) -> str:
     finally:
         db.close()
     return "marked"
+
+
+SETUP_POSTS = ("/setup/resume", "/setup/about", "/setup/key", "/setup/login", "/setup/mail")
+
+
+def setup_post(config_path: Path, path: str, form: dict, parts: dict, kr=None) -> list[str]:
+    """Handle one Setup form. Passwords and keys go to the password store and are never echoed."""
+    from . import setup_page as sp
+
+    def one(name):
+        return (form.get(name) or [""])[0]
+    try:
+        if path == "/setup/resume":
+            f = parts.get("resume")
+            if not isinstance(f, tuple):
+                return ["Pick a resume file first."]
+            return sp.save_resume(config_path, f[0], f[1])[0]
+        if path == "/setup/about":
+            return sp.save_about(config_path, form)
+        if path == "/setup/key":
+            return sp.save_model_key(config_path, one("provider"), one("key"), kr)
+        if path == "/setup/login":
+            return sp.save_login(one("site"), one("email"), one("password"), kr)
+        if path == "/setup/mail":
+            return sp.save_mail(config_path, one("address"), one("app_password"), kr)
+    except ConfigError as e:
+        return [f"Not saved: {e}"]
+    except ImportError:
+        return ['Saving keys and passwords needs the agent extras: pip install -e ".[apply]"']
+    except Exception as e:  # never echo what was typed
+        return [f"Not saved: {type(e).__name__}. Try again, or use the Terminal command in the README."]
+    return []
+
+
+def needs_setup(raw: dict) -> bool:
+    prof = raw.get("profile") or {}
+    return not prof.get("name") or prof.get("name") == "Your Name" or prof.get("email") == "you@example.com"
+
+
+RUN_PID = "run.pid"
+
+
+def run_busy(cfg) -> bool:
+    from .agent import pid_alive
+    try:
+        return pid_alive(int((cfg.data_dir / RUN_PID).read_text().strip()))
+    except (OSError, ValueError):
+        return False
+
+
+def start_run(config_path: Path, popen=None) -> str:
+    """`openapply run` in the background, one at a time, output in data/run.log."""
+    import subprocess
+    import sys
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    if run_busy(cfg):
+        return "finding_already"
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    log = open(cfg.data_dir / "run.log", "a", encoding="utf-8")
+    proc = (popen or subprocess.Popen)(
+        [sys.executable, "-u", "-m", "openapply.cli", "--config", str(config_path), "run"],
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        cwd=str(Path(config_path).parent), env={**os.environ, "PYTHONUNBUFFERED": "1"})
+    (cfg.data_dir / RUN_PID).write_text(str(getattr(proc, "pid", 0)))
+    return "finding"
 
 
 def make_handler(config_path: Path, token: str):
@@ -503,6 +569,8 @@ def make_handler(config_path: Path, token: str):
             if url.path == "/settings":
                 q = parse_qs(url.query)
                 return self._send(200, render_settings(self._raw(), token, saved=bool(q.get("saved"))))
+            if url.path == "/setup":
+                return self._send(200, self._setup_page())
             if url.path == "/":
                 from .db import DB
                 cfg = Config(self._raw(), config_path)
@@ -511,26 +579,46 @@ def make_handler(config_path: Path, token: str):
                     if (parse_qs(url.query).get("age") or [""])[0].isdigit() else None
                 notice = (parse_qs(url.query).get("agent") or [""])[0]
                 try:
-                    body = render_html(gather(db, cfg, age_days=age), served=True, token=token, notice=notice)
+                    data = gather(db, cfg, age_days=age)
+                    data["finding"] = run_busy(cfg)
+                    data["needs_setup"] = needs_setup(self._raw())
+                    body = render_html(data, served=True, token=token, notice=notice)
                 finally:
                     db.close()
                 return self._send(200, body)
             return self._send(404, "Not found", "text/plain")
 
+        def _setup_page(self, notes=None) -> str:
+            from .setup_page import render_setup, secrets_status
+            raw = self._raw()
+            return _page("Setup", render_setup(raw, token, secrets_status(raw), notes), "setup")
+
         def do_POST(self):
             path = urlparse(self.path).path
-            if not self._local_host() or path not in ("/settings", "/apply", "/mark"):
+            if not self._local_host() or path not in ("/settings", "/apply", "/mark", "/run", *SETUP_POSTS):
                 return self._send(403, "Forbidden", "text/plain")
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
                 return self._send(403, "Forbidden", "text/plain")
             length = int(self.headers.get("Content-Length") or 0)
-            if length > 200_000:
+            ctype = self.headers.get("Content-Type") or ""
+            if length > (11 * 1024 * 1024 if path == "/setup/resume" else 200_000):
                 return self._send(413, "Too large", "text/plain")
-            form = parse_qs(self.rfile.read(length).decode("utf-8"), keep_blank_values=True)
+            body = self.rfile.read(length)
+            if ctype.startswith("multipart/form-data"):
+                from .setup_page import parse_upload
+                parts = parse_upload(ctype, body)
+                form = {k: [v] for k, v in parts.items() if isinstance(v, str)}
+            else:
+                parts = {}
+                form = parse_qs(body.decode("utf-8"), keep_blank_values=True)
             if not secrets.compare_digest((form.get("token") or [""])[0], token):
-                return self._send(403, "This page is out of date. Reload the Filters page and try again.",
-                                  "text/plain")
+                return self._send(403, "This page is out of date. Reload it and try again.", "text/plain")
+            if path in SETUP_POSTS:
+                return self._send(200, self._setup_page(setup_post(config_path, path, form, parts)))
+            if path == "/run":
+                code = start_run(config_path)
+                return self._send(303, "", headers={"Location": f"/?agent={code}"})
             if path == "/mark":
                 code = mark_applied(config_path, (form.get("job") or [""])[0])
                 return self._send(303, "", headers={"Location": f"/?agent={code}"})

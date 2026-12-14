@@ -99,8 +99,10 @@ AGENT_NOTICES = {
               "application is ready for you. Reload this page to see how it went.",
     "noplaywright": 'The apply agent needs Playwright. In your terminal: pip install -e ".[apply]" then '
                     "playwright install chromium, then restart the dashboard.",
-    "nokey": "No model key found. Stop the dashboard, run export GEMINI_API_KEY=your-key in the same terminal, "
-             "then start it again. Without a key the agent only fills what your settings answer.",
+    "nokey": "No model key found, so the agent only fills what your settings answer. Save a key on the Setup "
+             "page for the rest.",
+    "finding": "Finding and scoring new jobs. This takes a few minutes; this page reloads by itself.",
+    "finding_already": "A search is already running. This page reloads by itself when it's done.",
     "nojob": "That job wasn't found. Reload the page and try again.",
     "marked": "Marked as applied. The tracker will pick up replies.",
 }
@@ -178,12 +180,21 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
     p = data["pipeline"]
     rate = f"{round(100 * data['responded'] / data['applied_total'])}%" if data["applied_total"] else "–"
     out = ["<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-           + ("<meta http-equiv='refresh' content='20'>" if served and (data.get("agent") or {}).get("state") == "running"
-              else "") +
+           + ("<meta http-equiv='refresh' content='20'>" if served and (
+               (data.get("agent") or {}).get("state") == "running" or data.get("finding")) else "") +
            f"<title>OpenApply</title><style>{CSS}{NAV_CSS}</style></head><body><main>",
-           ("<nav><a href='/' class='on'>Dashboard</a><a href='/settings'>Filters</a></nav>" if served else ""),
+           ("<nav><a href='/' class='on'>Dashboard</a><a href='/settings'>Filters</a><a href='/setup'>Setup</a></nav>"
+            if served else ""),
            f"<h1>Your job search</h1><div class='muted'>Updated {data['generated'].strftime('%d %b %Y, %H:%M UTC')}</div>",
            "<div class='grid' style='margin-top:16px'>"]
+    if served and data.get("needs_setup"):
+        out.insert(-1, "<p class='notice'>Start on the <a href='/setup'>Setup</a> page: add your resume and details, "
+                       "then pick what to look for on Filters.</p>")
+    if served and token:
+        busy = " (running now)" if data.get("finding") else ""
+        out.insert(-1, f"<form method='post' action='/run' class='apply'><input type='hidden' name='token' "
+                       f"value='{_e(token)}'><button type='submit'>Find jobs</button><span class='muted'> fetches "
+                       f"new postings, scores them and checks your inbox{busy}</span></form>")
     for label, val in (("New matches", len(data["matches"])), ("Applied", data["applied_total"]),
                        ("Assessments", p.get("oa", 0)), ("Interviews", p.get("interview", 0)),
                        ("Response rate", rate)):

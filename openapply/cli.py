@@ -124,11 +124,11 @@ def cmd_doctor(args):
         ok = False
         print(f"Model: ! {e}")
     from importlib.util import find_spec
-    from .config import LLM_PRESETS
+    from .config import LLM_PRESETS, api_key
     parts = []
     for name in cfg.agent.get("providers") or []:
         env = LLM_PRESETS.get(str(name).lower(), ("", "", ""))[2]
-        parts.append(f"{name} ({'key set' if not env or os.environ.get(env) else '! ' + env + ' not set'})")
+        parts.append(f"{name} ({'key set' if not env or api_key(env) else '! no key: save it on the Setup page'})")
     print(f"Apply agent: {', '.join(parts)}"
           + ("" if find_spec("playwright") else ' ! Playwright not installed: pip install -e ".[apply]" && playwright install chromium'))
     try:
@@ -543,10 +543,19 @@ def cmd_report(args):
 
 
 def cmd_dashboard(args):
-    from .dashboard import serve
+    from .dashboard import needs_setup, serve
+    target = Path(args.config or os.environ.get("OPENAPPLY_CONFIG") or "config.yaml")
+    if not target.exists():  # first run: start from the blank example and open the Setup page
+        example = resources.files("openapply").joinpath("data/config.example.yaml")
+        target.write_text(example.read_text(encoding="utf-8"), encoding="utf-8")
+        (target.parent / "profile").mkdir(exist_ok=True)
+        print(f"Created {target} for your settings (it stays on this computer).")
     cfg, _ = _ctx(args)  # checks the config loads before starting
-    httpd = serve(cfg.path, port=args.port, open_browser=not args.no_open,
-                  page="/settings" if args.filters else "/")
+    page = "/settings" if args.filters else "/"
+    import yaml
+    if needs_setup(yaml.safe_load(cfg.path.read_text(encoding="utf-8")) or {}) and not args.filters:
+        page = "/setup"
+    httpd = serve(cfg.path, port=args.port, open_browser=not args.no_open, page=page)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
