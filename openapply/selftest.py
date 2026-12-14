@@ -133,6 +133,7 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, log=print) -> dic
         except Stop:
             pass
         row["sign_in"] = page.signin
+        row["box_errors"] = list(getattr(page, "errors", []) or [])
         row["stopped_at"] = page.stopped_at
         for p in res.pages:
             row["filled"] += len(p["filled"])
@@ -219,6 +220,8 @@ def report(rows: list[dict]) -> str:
             out.append(f"    yours by design: {q}")
         if r.get("stopped_at"):
             out.append(f"    stopped at: {r['stopped_at']}")
+        for e in r.get("box_errors", [])[:3]:
+            out.append(f"    why a box refused: {e}")
         if r.get("note"):
             out.append(f"    {r['note']}")
         if r["error"]:

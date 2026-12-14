@@ -607,13 +607,23 @@ SCAN_JS = r"""
               if (by) t = by.split(' ').map(i => (document.getElementById(i) || {}).innerText || '').join(' '); }
     if (!t) t = el.getAttribute('aria-label') || '';
     if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
-    if (!t) { const w = el.closest('fieldset, [role=group], [role=radiogroup], .field, .application-question, .form-group, [data-automation-id^=formField], [class*=question], [class*=field]');
-              if (w) { const l = w.querySelector('legend, label, .application-label, [data-automation-id=richText], .text'); if (l) t = l.innerText; } }
+    // Otherwise the nearest wrapper that holds a label (Lever puts the box in .application-field
+    // and the question one level up, so the first wrapper isn't always the right one).
+    const wraps = 'fieldset, [role=group], [role=radiogroup], .field, .application-question, .form-group, [data-automation-id^=formField], [class*=question], [class*=field]';
+    for (let w = el.parentElement, i = 0; !t && w && i < 6; w = w.parentElement, i++) {
+      if (!w.matches(wraps)) continue;
+      const l = w.querySelector('legend, label, .application-label, [data-automation-id=richText], .text');
+      if (l && !l.contains(el)) t = l.innerText;
+    }
     if (!t) t = el.getAttribute('placeholder') || el.getAttribute('name') || '';
     return clean(t);
   };
   const out = []; let n = 0; const groups = {};
   const tag = el => { const id = prefix + (n++); el.setAttribute('data-openapply', id); return id; };
+  // A second way to find the box if the page redraws its form after the scan (the tag is then gone).
+  const css = el => el.id ? '#' + CSS.escape(el.id)
+                   : el.name ? el.tagName.toLowerCase() + '[name="' + CSS.escape(el.name) + '"]' +
+                               (el.type === 'radio' ? '[value="' + CSS.escape(el.value) + '"]' : '') : '';
   for (const el of document.querySelectorAll('input, textarea, select')) {
     let type = (el.tagName === 'TEXTAREA' ? 'textarea' : el.tagName === 'SELECT' ? 'select'
                   : (el.getAttribute('type') || 'text')).toLowerCase();
@@ -624,7 +634,7 @@ SCAN_JS = r"""
     // "required" input, for example): not a question of its own, so it isn't listed twice.
     if (type !== 'file' && (el.getAttribute('aria-hidden') === 'true' ||
         (el.tabIndex === -1 && parseFloat(getComputedStyle(el).opacity) === 0))) continue;
-    const required = el.required || el.getAttribute('aria-required') === 'true' || /\*/.test(labelOf(el));
+    const required = el.required || el.getAttribute('aria-required') === 'true' || /[*✱]/.test(labelOf(el));
     if (type === 'radio') {
       const name = el.name || ('radio-' + n);
       const w = el.closest('fieldset, [role=radiogroup], [role=group], .application-question, .field, [class*=question]');
@@ -632,12 +642,12 @@ SCAN_JS = r"""
       if (w) { const l = w.querySelector('legend, .application-label, label:not(:has(input))'); if (l) q = clean(l.innerText); }
       if (!groups[name]) { groups[name] = {ref: tag(el), tag: 'input', type: 'radio', label: q || labelOf(el),
                                            required, options: [], value: ''}; out.push(groups[name]); }
-      const opt = {text: labelOf(el), ref: tag(el)};
+      const opt = {text: labelOf(el), ref: tag(el), css: css(el)};
       groups[name].options.push(opt);
       if (el.checked) groups[name].value = opt.text;
       continue;
     }
-    const f = {ref: tag(el), tag: el.tagName.toLowerCase(), type, label: labelOf(el), required,
+    const f = {ref: tag(el), css: css(el), tag: el.tagName.toLowerCase(), type, label: labelOf(el), required,
                value: (type === 'file' || type === 'password') ? '' : (el.value || '')};
     if (type === 'select') { f.options = Array.from(el.options).map(o => clean(o.text));
                              f.value = el.selectedIndex > 0 ? clean(el.options[el.selectedIndex].text) : ''; }
@@ -647,7 +657,7 @@ SCAN_JS = r"""
   for (const el of document.querySelectorAll('[role=combobox]:not(input), button[aria-haspopup=listbox]')) {
     if (!vis(el)) continue;
     const text = clean(el.innerText);
-    out.push({ref: tag(el), tag: el.tagName.toLowerCase(), type: 'combobox', label: labelOf(el),
+    out.push({ref: tag(el), css: css(el), tag: el.tagName.toLowerCase(), type: 'combobox', label: labelOf(el),
               required: el.getAttribute('aria-required') === 'true' || /\*/.test(labelOf(el)),
               value: /^(select|choose)/i.test(text) ? '' : text});
   }
@@ -724,6 +734,16 @@ def _words(text: str) -> list[str]:
 
 
 OTHER_NAME = {new: old for old, new in ALIASES.items() if " " not in new and len(old) > 3}
+# Types a value into a box the React way (the native setter, then input and change events).
+SET_VALUE_JS = """(e, v) => {
+  if (!(e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement) || e.disabled || e.readOnly) return false;
+  const proto = e instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(e, v);
+  e.dispatchEvent(new Event('input', {bubbles: true}));
+  e.dispatchEvent(new Event('change', {bubbles: true}));
+  e.dispatchEvent(new Event('blur', {bubbles: true}));
+  return e.value === v;
+}"""
 LOADING = re.compile(r"^\s*(loading|searching)\b|^\s*$", re.I)
 
 
@@ -762,11 +782,19 @@ class BrowserPage:
         self.page = page
         self.frames: dict = {}
         self.popups: list = []
+        self.css: dict = {}
+        self.errors: list[str] = []
         self._timeouts(page)
         try:
             page.on("popup", self.popups.append)  # a site may open its next step in a new tab
         except Exception:
             pass
+
+    def _failed(self, what: str, e: Exception) -> None:
+        """Keep the first few reasons a box refused an answer, for the self-test report."""
+        if len(self.errors) < 3:
+            first = (str(e).splitlines() or [""])[0][:160]
+            self.errors.append(f"{what}: {type(e).__name__}: {first}")
 
     def _timeouts(self, page):
         try:
@@ -792,11 +820,20 @@ class BrowserPage:
         return self.frames.get(ref.split("-")[0], self.page.main_frame)
 
     def _loc(self, ref):
-        return self._frame(ref).locator(f'[data-openapply="{ref}"]')
+        frame = self._frame(ref)
+        loc = frame.locator(f'[data-openapply="{ref}"]')
+        try:
+            if not loc.count() and self.css.get(ref):  # the page redrew its form: find the box again
+                alt = frame.locator(self.css[ref])
+                if alt.count():
+                    return alt
+        except Exception:
+            pass
+        return loc
 
     def scan(self) -> dict:
         out = {"url": self.page.url, "fields": [], "buttons": [], "text": ""}
-        self.frames = {}
+        self.frames, self.css = {}, {}
         for i, frame in enumerate(self.page.frames):
             prefix = f"f{i}"
             if CAPTCHA_FRAME.search(frame.url or ""):
@@ -807,6 +844,10 @@ class BrowserPage:
                 continue
             self.frames[prefix] = frame
             out["fields"] += snap["fields"]
+            for f in snap["fields"]:
+                for item in [f] + [o for o in f.get("options") or [] if isinstance(o, dict)]:
+                    if item.get("css"):
+                        self.css[item["ref"]] = item["css"]
             out["buttons"] += snap["buttons"]
             out["text"] = (out["text"] + " " + snap["text"]).strip()[:4000]
             if i and snap["fields"]:
@@ -822,7 +863,11 @@ class BrowserPage:
             loc = self._loc(ref).first
             searchy = loc.evaluate(self.AUTOCOMPLETE_JS) or bool(self.PLACE_LABEL.search(label or ""))
             if not searchy:
-                loc.fill(value)
+                try:
+                    loc.fill(value)
+                except Exception as e:  # Playwright couldn't type into it: set it the way the page's own code would
+                    if not loc.evaluate(SET_VALUE_JS, value):
+                        raise e
                 return True
             # Search-as-you-type (a location box, for example): type a little, then pick a suggestion.
             loc.fill("")
@@ -837,7 +882,8 @@ class BrowserPage:
                 loc.fill(value)
                 return True
             return picked
-        except Exception:
+        except Exception as e:
+            self._failed("fill", e)
             return False
 
     def _visible_options(self, ref):
@@ -876,7 +922,8 @@ class BrowserPage:
         try:
             self._loc(ref).first.set_input_files(str(path))
             return True
-        except Exception:
+        except Exception as e:
+            self._failed("upload", e)
             return False
 
     def choose(self, ref, value, option_ref=None) -> bool:
@@ -898,7 +945,8 @@ class BrowserPage:
                 return True
             self.page.keyboard.type(suggestion_query(value), delay=40)
             return bool(self._pick_from_list(ref, value))
-        except Exception:
+        except Exception as e:
+            self._failed("choose", e)
             return False
 
     def mark(self, ref, state) -> None:

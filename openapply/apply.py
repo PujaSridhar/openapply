@@ -49,7 +49,7 @@ LABEL_RULES: list[tuple[str, str]] = [
     (r"why .*(role|position|job|team)|interest(ed)? in (this|the) (role|position)", "why_role"),
     (r"sponsor", "needs_sponsorship"),
     (r"authori[sz]ed to work|work authori[sz]ation|legally (allowed|eligible|permitted)|right to work", "work_authorization"),
-    (r"notice period|start date|available to start|earliest .*start|when can you start", "notice_period"),
+    (r"notice period|start date(?!\s*(month|year))|available to start|earliest .*start|when can you start", "notice_period"),
     (r"salary|compensation|\bctc\b|pay expectation|expected pay", "salary_expectation"),
     (r"relocat", "willing_to_relocate"),
     (r"hear about|how did you find|referr?al source|source of application", "how_did_you_hear"),
@@ -65,7 +65,7 @@ LABEL_RULES: list[tuple[str, str]] = [
 
 def map_label(label: str, field_type: str = "text") -> str | None:
     """Which saved value belongs in a field with this label? None = leave it for the person."""
-    text = re.sub(r"\s+", " ", label or "").strip()
+    text = re.sub(r"\s+", " ", re.sub(r"[*✱]|\(required\)", " ", label or "")).strip()
     if not text or NEVER.search(text):
         return None
     if field_type in ("checkbox", "radio", "hidden", "submit", "button", "password", "date"):

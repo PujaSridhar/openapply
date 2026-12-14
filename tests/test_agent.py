@@ -652,3 +652,29 @@ def test_city_list_that_only_knows_the_old_name():
     bp._pick_from_list = pick
     assert bp.fill("f0-1", "Bengaluru, Karnataka, India", label="Location (City)") is True
     assert tried == ["Bengaluru", "Bangalore"]
+
+
+def test_lever_style_labels_and_marks():
+    from openapply.apply import map_label
+    assert map_label("Full name ✱") == "name"
+    assert map_label("Start date month*") is None  # a work-history date, not when you can start
+    assert map_label("Earliest start date") == "notice_period"
+
+
+def test_box_found_again_after_the_page_redraws():
+    from openapply.agent import BrowserPage
+
+    class Loc:
+        def __init__(self, n): self.n = n
+        def count(self): return self.n
+
+    class Frame:
+        def locator(self, sel): return Loc(0 if "data-openapply" in sel else 1)
+
+    class Pg:
+        main_frame = Frame()
+        def on(self, *a): pass
+
+    bp = BrowserPage(Pg())
+    bp.css["f0-3"] = "#first_name"
+    assert bp._loc("f0-3").count() == 1
