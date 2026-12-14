@@ -77,9 +77,12 @@ class FakePage:
         self.pauses.append(message)
         if interrupt and interrupt():
             return "next"
+        answer = self.pause_answers.pop(0) if self.pause_answers else choices[0]
+        if answer == "I submitted it" and self.i < len(self.snaps) - 1:
+            self.i += 1  # the site's confirmation page
         if "Sign in" in message:  # she signs in herself; the form shows next
             self.i += 1
-        return self.pause_answers.pop(0) if self.pause_answers else choices[0]
+        return answer
 
 
 class FakeResponse:
@@ -258,7 +261,11 @@ def test_workday_pauses_for_sign_in_and_walks_to_review(setup):
     assert acts["Why do you want to work at Acme?"].startswith("I want to work on Acme")
     assert "Gender" not in acts and "Ethnicity" not in acts
     assert any("required questions on this page are yours" in p for p in page.pauses)  # the consent box
-    assert res.outcome == "submitted" and res.model_calls == 1
+    assert res.outcome == "ready" and res.model_calls == 1  # no confirmation page: not marked applied
+    snaps = workday() + [{"url": "u", "fields": [], "buttons": [], "text": "Thank you for applying to Acme!"}]
+    page = FakePage(snaps, pause_answers=["Continue", "Continue", "I submitted it"])
+    res = run(page, setup, FakeSession([]), job=job(source="workday", company="Acme"))
+    assert res.outcome == "submitted"
 
 
 def test_stops_when_the_form_does_not_move(setup):

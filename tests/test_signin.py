@@ -42,6 +42,11 @@ def test_login_is_picked_by_host_then_site_then_default(kr):
     intel = creds.login_for("https://intel.wd1.myworkdayjobs.com/en-US/External/login", kr=kr)
     assert intel.password == "intel-pass"
     assert creds.login_for("https://nvidia.wd5.myworkdayjobs.com/x", kr=kr).password == "wd-pass"
+    url = ("https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/US-CA-Santa-Clara/"
+           "Machine-Learning-Engineer--AI-Safety_JR2021784-1/apply/applyManually")
+    only_default = FakeKeyring()
+    creds.save("default", "a@b.com", PW, only_default)
+    assert creds.login_for(url, kr=only_default).password == PW
     assert creds.login_for("https://my.greenhouse.io/users/sign_in", kr=kr).password == PW
     assert creds.login_for("https://careers.example.com/login", extra_hosts=["careers.example.com"],
                            kr=kr).password == PW
@@ -119,7 +124,7 @@ def test_sign_in_errors_are_logged_without_the_password(kr):
     logs = []
     s = SignIn(cfg_with(), log=logs.append, lookup=lambda u, e: creds.login_for(u, e, kr=kr))
     out = s(SimpleNamespace(page=Untouchable("https://intel.wd1.myworkdayjobs.com/login", boom=f"bad {'intel-pass'}")))
-    assert out[0] == "her" and logs and "intel-pass" not in " ".join(logs) and "***" in logs[0]
+    assert out[0] == "her" and logs and "intel-pass" not in " ".join(logs) and "***" in logs[-1]
 
 
 def test_agent_keeps_going_after_a_saved_sign_in(tmp_path):

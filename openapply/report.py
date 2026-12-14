@@ -102,6 +102,7 @@ AGENT_NOTICES = {
     "nokey": "No model key found. Stop the dashboard, run export GEMINI_API_KEY=your-key in the same terminal, "
              "then start it again. Without a key the agent only fills what your settings answer.",
     "nojob": "That job wasn't found. Reload the page and try again.",
+    "marked": "Marked as applied. The tracker will pick up replies.",
 }
 
 
@@ -167,6 +168,7 @@ NAV_CSS = ("nav{display:flex;gap:14px;margin-bottom:18px;flex-wrap:wrap}nav a{co
            "nav a.on{font-weight:600;color:var(--fg)}nav.ages{font-size:14px;margin:0 0 10px}"
            "form.apply{margin-top:8px;font-size:13px}form.apply button{font:inherit;font-weight:600;border:0;"
            "border-radius:7px;padding:5px 14px;background:var(--accent);color:#fff;cursor:pointer}"
+           "form.apply button.secondary{background:var(--line);color:var(--fg)}"
            ".notice{background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px 12px}")
 
 
@@ -239,7 +241,13 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
             out.append(f"</ul><form method='post' action='/apply' class='apply'><input type='hidden' name='token' "
                        f"value='{_e(token)}'><input type='hidden' name='job' value='{ref}'>"
                        f"<button type='submit'>Apply</button><span class='muted'> fills the form, you press Submit"
-                       f"</span></form></div>")
+                       f"</span></form>")
+            # matches are only jobs not applied to yet
+            out.append(f"<form method='post' action='/mark' class='apply'><input type='hidden' name='token' "
+                       f"value='{_e(token)}'><input type='hidden' name='job' value='{ref}'>"
+                       f"<button type='submit' class='secondary'>Mark applied</button><span class='muted'> once "
+                       f"you've pressed Submit</span></form>")
+            out.append("</div>")
         else:
             out.append(f"</ul><div class='muted' style='margin-top:6px;font-size:13px'>Next: <code>openapply kit {ref}</code>"
                        f" then <code>openapply apply {ref} --agent</code></div></div>")

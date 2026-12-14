@@ -449,6 +449,23 @@ def start_agent(config_path: Path, ref: str, popen=None) -> str:
     return "started"
 
 
+def mark_applied(config_path: Path, ref: str) -> str:
+    """She pressed Mark applied on the dashboard, after submitting the form herself."""
+    from .db import DB
+    if not re.fullmatch(r"[0-9a-f]{4,40}", ref or ""):
+        return "nojob"
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    db = DB(cfg.db_path)
+    try:
+        uid = db.find_uid(ref)
+        if not uid:
+            return "nojob"
+        db.set_status(uid, "applied", note="you marked it applied on the dashboard")
+    finally:
+        db.close()
+    return "marked"
+
+
 def make_handler(config_path: Path, token: str):
     config_path = Path(config_path)
 
@@ -502,7 +519,7 @@ def make_handler(config_path: Path, token: str):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if not self._local_host() or path not in ("/settings", "/apply"):
+            if not self._local_host() or path not in ("/settings", "/apply", "/mark"):
                 return self._send(403, "Forbidden", "text/plain")
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
@@ -514,6 +531,9 @@ def make_handler(config_path: Path, token: str):
             if not secrets.compare_digest((form.get("token") or [""])[0], token):
                 return self._send(403, "This page is out of date. Reload the Filters page and try again.",
                                   "text/plain")
+            if path == "/mark":
+                code = mark_applied(config_path, (form.get("job") or [""])[0])
+                return self._send(303, "", headers={"Location": f"/?agent={code}"})
             if path == "/apply":
                 code = start_agent(config_path, (form.get("job") or [""])[0])
                 return self._send(303, "", headers={"Location": f"/?agent={code}"})

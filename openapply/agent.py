@@ -60,6 +60,10 @@ FORBIDDEN_BUTTON = re.compile(r"submit|send|finish|confirm|complete|sign (in|up)
 # Pages where you have to sign in or make an account first.
 SIGN_IN_TEXT = re.compile(r"\b(sign in|log in|login|create (an )?account|forgot (your )?password|"
                           r"verify your email|enter (the )?(code|otp))\b", re.I)
+# What a site shows once an application has really gone in.
+CONFIRMED = re.compile(r"thank(s| you) for (applying|your application|your interest)|application (has been |was )?"
+                       r"(submitted|received|sent)|we.ve received your application|you.ve (successfully )?applied|"
+                       r"successfully (submitted|applied)", re.I)
 # Questions whose answer choices give away that they're about identity (EEO pages).
 EEO_OPTIONS = re.compile(r"decline to (self[- ]identify|answer|state)|prefer not to (say|answer|disclose)|"
                          r"i don.t wish to answer|not a protected veteran|hispanic or latino", re.I)
@@ -436,6 +440,7 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
             choice = page.pause((why + " " if why else "") + "Sign in or create your account here yourself. "
                                 "When the application form shows, press Continue.", ["Continue", "Stop"])
             if choice != "Continue":
+                log("  the tab was closed" if choice == "closed" else "  you pressed Stop")
                 res.outcome = "stopped"
                 return res
             continue
@@ -500,9 +505,13 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
         res.pages.append({"url": snap.get("url"), "filled": [s.__dict__ for s in filled],
                           "left": [s.__dict__ for s in left]})
         log(f"Page {len(res.pages)}: filled {len(filled)}, left {len(left)} for you")
+        boxes = [s for s in left if s.ftype == "checkbox" and not s.required]
         for s in left:
-            if s.required or s.ftype not in ("checkbox",):
+            if s not in boxes:
                 log(f"  - {s.label[:80] or s.ftype}: {s.reason}")
+        if boxes:
+            names = ", ".join(s.label[:40] for s in boxes[:4] if s.label)
+            log(f"  - {len(boxes)} optional tick box(es), yours to tick or leave" + (f": {names}" if names else ""))
 
         nxt = advance_button(snap.get("buttons") or [])
         if nxt is None:
@@ -510,7 +519,17 @@ def run_agent(page, job, *, values: dict, facts: dict, resume, resume_upload: Pa
                                 "that are yours to tick, solve any \"I'm not a robot\" check, then press Submit "
                                 "yourself. Press Hide if this note is in your way.",
                                 ["I submitted it", "Not yet"], **({"interrupt": wants_next} if wants_next else {}))
-            res.outcome = "submitted" if choice == "I submitted it" else "ready"
+            if choice == "I submitted it":
+                page.settle()
+                if CONFIRMED.search(page.scan().get("text") or ""):
+                    res.outcome = "submitted"
+                    return res
+                log("  I didn't see the site's confirmation page, so it isn't marked as applied. If you did submit "
+                    "it, press Mark applied on the dashboard.")
+                res.notes.append("not marked applied: no confirmation page seen")
+            elif choice == "closed":
+                log("  the tab was closed")
+            res.outcome = "ready"
             return res
         if any(s.required for s in left):
             choice = page.pause("Some required questions on this page are yours (outlined in orange). "
@@ -849,8 +868,12 @@ class BrowserPage:
                 if "timeout" in type(e).__name__.lower() or "timeout" in str(e).lower()[:60]:
                     if interrupt and interrupt():
                         return "next"
-                    try:  # a page change that didn't raise: put the note back
-                        shown = bool(self.page.evaluate("() => !!document.getElementById('openapply-banner')"))
+                    try:  # a press that landed just now, or a page change that didn't raise
+                        state = self.page.evaluate("() => [window.__openapply || null, "
+                                                   "!!document.getElementById('openapply-banner')]")
+                        if state[0]:
+                            return state[0]
+                        shown = bool(state[1])
                     except Exception:
                         shown = False
                     continue
@@ -1087,7 +1110,9 @@ CODE_PAGE = re.compile(r"verification code|enter (the |your )?(code|otp|passcode
 TWO_FACTOR = re.compile(r"authenticator app|two[- ]factor|\b2fa\b|security key|passkey|text message|\bsms\b", re.I)
 BAD_LOGIN = re.compile(r"wrong|incorrect|invalid|doesn.t match|not recogni[sz]ed|locked|too many", re.I)
 EMAIL_BOX = ("input[type=email]:visible, input[autocomplete=username]:visible, input[autocomplete=email]:visible, "
-             "input[name*=email i]:visible, input[id*=email i]:visible")
+             "input[name*=email i]:visible, input[id*=email i]:visible, input[data-automation-id*=email i]:visible, "
+             "input[name*=user i]:visible, input[id*=user i]:visible")
+TEXT_BOX = "input[type=text]:visible, input:not([type]):visible"
 CODE_BOX = ("input[autocomplete=one-time-code]:visible, input[name*=code i]:visible, input[id*=code i]:visible, "
             "input[name*=otp i]:visible, input[inputmode=numeric]:visible")
 
@@ -1135,19 +1160,32 @@ class SignIn:
         loc = frame.locator(selector)
         return loc.first if loc.count() else None
 
+    def _email_box(self, frame):
+        box = self._first(frame, EMAIL_BOX)
+        if box is None:  # a sign-in form with one plain text box: that's the email
+            texts = frame.locator(TEXT_BOX)
+            box = texts.first if texts.count() == 1 else None
+        return box
+
     @staticmethod
-    def _press(frame, pattern) -> bool:
+    def _click(el) -> None:
+        try:
+            el.click(timeout=4000)
+        except Exception:  # Workday lays a see-through layer over its buttons; click through it
+            el.click(force=True, timeout=4000)
+
+    def _press(self, frame, pattern) -> bool:
         for role in ("button", "link"):
             loc = frame.get_by_role(role, name=pattern)
             for i in range(min(loc.count(), 5)):
                 el = loc.nth(i)
                 if el.is_visible():
-                    el.click()
+                    self._click(el)
                     return True
         sub = frame.locator("input[type=submit]:visible")
         for i in range(min(sub.count(), 3)):
             if pattern.match(sub.nth(i).get_attribute("value") or ""):
-                sub.nth(i).click()
+                self._click(sub.nth(i))
                 return True
         return False
 
@@ -1165,21 +1203,33 @@ class SignIn:
         login = (self.lookup or login_for)(url, self.extra)
         self._login = login
         if login is None:
+            from .creds import site_for_host
+            self.log(f"  no saved login for {host}" + (" (save one with: openapply creds set)"
+                                                        if site_for_host(host, self.extra) else
+                                                        " (not an application site I sign in to)"))
             return "her", ""
+        self.log(f"  signing in to {host} with your saved login")
         frame = pg.main_frame  # the site's own top page only
         pw = frame.locator("input[type=password]:visible")
         if pw.count() >= 2 and not self.create and self._press(frame, SWITCH_TO_SIGN_IN):
-            self._settle(pg)  # Workday opens on "Create Account"; its Sign In switches the form
+            self.log("  switched to the Sign In form")  # Workday opens on "Create Account"
+            self._settle(pg)
             pw = frame.locator("input[type=password]:visible")
         n = pw.count()
+        if n == 0 and self._first(frame, EMAIL_BOX) is None and self._press(frame, SWITCH_TO_SIGN_IN):
+            self.log("  opened the Sign In form")  # a page that only shows a Sign In button
+            self._settle(pg)
+            pw = frame.locator("input[type=password]:visible")
+            n = pw.count()
         if n >= 2:
             if not self.create:
                 return "her", ("This site wants a new account, and creating accounts is off "
                                "(agent.sign_in.create_accounts in config.yaml).")
             if n != 2 or host_of(pg.url) != host:
                 return "her", ""
-            box = self._first(frame, EMAIL_BOX)
+            box = self._email_box(frame)
             if box is None:
+                self.log("  couldn't find the email box on the create-account form")
                 return "her", ""
             box.fill(login.email)
             pw.nth(0).fill(login.password)
@@ -1189,41 +1239,45 @@ class SignIn:
                            "terms box if you agree to it and press Create Account yourself.")
         if host in self.tried:
             return "her", "Your saved password didn't get past this page once already."
-        box = self._first(frame, EMAIL_BOX)
+        box = self._email_box(frame)
         if n == 0:  # email first, password on the next step
             if box is None:
+                self.log(f"  couldn't find a sign-in form on {host}")
                 return "her", ""
             box.fill(login.email)
             asked = datetime.now(timezone.utc)
             if not self._press(frame, SIGN_IN_BUTTON):
-                return "her", ""
+                box.press("Enter")
             self._settle(pg)
             pw = frame.locator("input[type=password]:visible")
             if not pw.count():
                 if CODE_PAGE.search(self._text(frame)) and not TWO_FACTOR.search(self._text(frame)):
                     return self._code(pg, host, asked)
+                self.log("  no password box showed after the email step")
                 return "her", ""
-            box = self._first(frame, EMAIL_BOX)
+            box = self._email_box(frame)
         if box is not None and (box.input_value() or "").strip().lower() != login.email.lower():
             box.fill(login.email)
         if host_of(pg.url) != host:  # the page moved somewhere else: don't type
+            self.log("  the page moved to another site, so I didn't type the password")
             return "her", ""
         self.tried.add(host)
         pw.first.fill(login.password)
         asked = datetime.now(timezone.utc)
         if not self._press(frame, SIGN_IN_BUTTON):
-            pw.first.fill("")
-            return "her", ""
+            pw.first.press("Enter")
         self._settle(pg)
         text = self._text(pg.main_frame)
         still = pg.main_frame.locator("input[type=password]:visible").count() > 0
         if still and BAD_LOGIN.search(text):
+            self.log(f"  {host} didn't accept the saved login")
             return "her", f"Your saved password didn't work on {host}."
         if TWO_FACTOR.search(text):
             return "her", "This site wants a second sign-in step from your phone or an app."
         if CODE_PAGE.search(text):
             return self._code(pg, host, asked)
         if still:
+            self.log("  still on the sign-in page after pressing Sign In")
             return "her", "Signing in didn't finish (there may be an \"I'm not a robot\" check)."
         self.log(f"  signed in to {host}")
         return "done", ""
