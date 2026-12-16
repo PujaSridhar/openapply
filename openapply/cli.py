@@ -347,6 +347,10 @@ def _apply_agent(cfg, db, uid, browser):
     if len(cfg.tracks()) > 1:
         print(f"Using your '{track['name']}' resume")
     print(f"Apply agent: {job.title} at {job.company}. It fills the form and stops before Submit.")
+    from .resume_pdf import tailored_for
+    tailored = tailored_for(kit_dir, Path(track["resume_file"]), job, cfg)
+    if tailored:
+        track = {**track, "resume_upload": tailored}
     result = fill_job(browser, cfg, db, job, track=track, resume=resume, answers=load_answers(kit_dir))
     log_path = write_log(result, kit_dir)
     filled = sum(len(p["filled"]) for p in result.pages)
@@ -442,6 +446,36 @@ def cmd_mark(args):
     db.set_status(uid, args.status, note=args.note or "", force=True)
     job = db.get_job(uid)
     print(f"{job.company} / {job.title}: {args.status}")
+
+
+def cmd_tailor(args):
+    from .resume_pdf import MODES, build, file_name
+    from .tailor import build_kit, write_kit
+    cfg, db = _ctx(args)
+    uid = _resolve(db, args.id)
+    job, score = db.get_job(uid), db.score_for(uid)
+    track = cfg.track(score.track if score else None)
+    app = db.application(uid)
+    kit_dir = Path(app["kit_dir"]) if app and app["kit_dir"] else None
+    if not kit_dir or not kit_dir.exists():
+        resume = _resume(cfg, track["name"])
+        kit_dir = write_kit(build_kit(job, score, resume, cfg.profile, cfg.search, None,
+                                      cfg.search.get("extra_skills")), cfg.data_dir / "kits")
+        db.set_kit_dir(uid, str(kit_dir))
+    mode = args.mode or str(cfg.agent.get("tailored_resume") or "reorder")
+    if mode not in MODES or mode == "off":
+        mode = "reorder"
+    try:
+        pdf, changes = build(Path(track["resume_file"]), job, kit_dir / "resume", mode=mode,
+                             name=str(cfg.profile.get("name") or ""), extra_skills=cfg.search.get("extra_skills"),
+                             page_size=str(cfg.agent.get("resume_page_size") or "Letter"))
+    except (ValueError, RuntimeError) as e:
+        sys.exit(f"Couldn't make the resume: {e}")
+    print(f"Resume for {job.title} at {job.company}: {pdf}")
+    for c in changes or ["no changes: your resume already leads with what this job asks for"]:
+        print(f"  - {c}")
+    print(f"Its text is in {pdf.parent / 'resume.md'}. The apply agent uploads {file_name(str(cfg.profile.get('name') or ''))} "
+          "for this job unless agent.tailored_resume is off.")
 
 
 def cmd_selftest(args):
@@ -627,6 +661,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("status", choices=STATUSES)
     s.add_argument("--note")
     s.set_defaults(fn=cmd_mark)
+    s = sub.add_parser("tailor", help="make a resume PDF for one job: your resume, reordered for it")
+    s.add_argument("id", help="job id from `openapply list`, or words from the company and title")
+    s.add_argument("--mode", choices=["reorder", "reword"],
+                   help="reorder (default) keeps your wording; reword also uses the kit's checked rewordings")
+    s.set_defaults(fn=cmd_tailor)
+
     s = sub.add_parser("selftest", help="try the apply agent on live forms (never submits) and write a report")
     s.add_argument("--per-site", type=int, default=2, help="forms per application site (default 2)")
     s.add_argument("--site", action="append", choices=["workday", "greenhouse", "ashby", "lever", "smartrecruiters",

@@ -35,6 +35,7 @@ class Kit:
     flags: list[str] = field(default_factory=list)
     method: str = "template"
     bullet_sources: list[str] = field(default_factory=list)
+    rewordings: dict[str, str] = field(default_factory=dict)  # your bullet -> a checked rewording
 
 
 # ---- honesty check ------------------------------------------------------------------
@@ -218,6 +219,8 @@ def build_kit(job: Job, score: Score | None, resume: Resume, profile: dict, sear
                     out_bullets.append(b.text)
                 else:
                     out_bullets.append(text)
+                    if text != b.text:
+                        kit.rewordings[b.text] = text
             draft["bullets"] = out_bullets
             for key in ("summary", "why_company", "why_role", "about_you", "project", "cover_letter", "outreach_note"):
                 text = str(data.get(key) or "").strip()
@@ -293,6 +296,7 @@ def write_kit(kit: Kit, out_root: Path) -> Path:
     lines += ["---", "Edit anything here. `openapply apply` uses answers.json, so edit that file to change what gets "
               "pre-filled. Nothing is submitted for you."]
     (out / "kit.md").write_text("\n".join(lines), encoding="utf-8")
+    (out / "rewordings.json").write_text(json.dumps(kit.rewordings, indent=2, ensure_ascii=False), encoding="utf-8")
     (out / "answers.json").write_text(json.dumps(kit.answers, indent=2, ensure_ascii=False), encoding="utf-8")
     (out / "job.md").write_text(f"# {job.title} at {job.company}\n\n{job.url}\n\n{job.description}", encoding="utf-8")
     return out

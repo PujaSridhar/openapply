@@ -302,6 +302,16 @@ Keys are read only from environment variables, never from `config.yaml`.
 The older helper, `openapply apply <id>` without `--agent`, fills only the
 fields your settings answer and uses no model.
 
+### A resume made for each job
+
+When the apply agent fills a form, it uploads a copy of your resume arranged for that job: in each role and project the bullets that match the posting come first, the best-matching projects come first, and in each skills line the skills the posting names come first. It never adds a word: every line is yours (a check refuses the PDF otherwise), and the PDF is real text that application sites can read. It needs your resume as Markdown with `## ` sections (`profile/resume.md`; the Setup page makes one from your PDF).
+
+```bash
+openapply tailor "openai applied ai"     # make it for one job and see what changed
+```
+
+The PDF and its text land in the job's kit folder (`data/kits/<job>/resume/`). Set `agent.tailored_resume` to `reword` to also use the kit's model rewordings (only ones that pass the honesty check: no number or skill that isn't on your resume), or `off` to always upload your own PDF. `agent.resume_page_size` is `Letter` or `A4`.
+
 ### Optional: let the agent sign in for you
 
 Workday and some other sites make you sign in to apply. Save your login once
@@ -399,6 +409,7 @@ If anything crashes, OpenApply prints one line and keeps the details in `data/er
 | `apply <id>` | pre-fill the form; you submit (`--agent` fills every page with a model) |
 | `creds set\|show\|delete\|mail` | save your job-site login and inbox app password in Keychain (`--site workday`) |
 | `mark <id> <status>` | set a status by hand (`applied`, `skipped`, `interview`...); `<id>` can also be words, like `"notion data scientist"` |
+| `tailor <job>` | make a resume PDF for one job: your resume with what the job asks for first (`--mode reword`) |
 | `selftest` | try the apply agent on a few live forms per site, never submitting, and write a report (`--site workday`, `--url <link>`, `--per-site 3`) |
 | `add-url <url>` | add and score one job from its link |
 | `add-company <url>` | turn a careers page link into a config line |

@@ -98,6 +98,11 @@ agent:
   seconds_between_calls: 6
   max_calls_per_application: 12
   max_pages: 12
+  # A resume PDF made for each job from profile/resume.md (see `openapply tailor`):
+  # reorder = your words, with what the job asks for first; reword = also the kit's checked
+  # rewordings; off = always upload your own PDF.
+  tailored_resume: reorder
+  resume_page_size: Letter  # or A4
   sign_in:
     # Save your job-site login with `openapply creds set` (it goes into your Mac's Keychain,
     # never into this file). The agent then signs in by itself on Workday, Greenhouse and other
