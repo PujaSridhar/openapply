@@ -678,3 +678,10 @@ def test_box_found_again_after_the_page_redraws():
     bp = BrowserPage(Pg())
     bp.css["f0-3"] = "#first_name"
     assert bp._loc("f0-3").count() == 1
+
+
+def test_workday_picks_sign_in_with_email_only():
+    from openapply.agent import EMAIL_SIGN_IN
+    assert EMAIL_SIGN_IN.match("Sign in with email")
+    for other in ("Sign in with Google", "Sign in with LinkedIn", "Sign in with Apple", "Sign In"):
+        assert not EMAIL_SIGN_IN.match(other)

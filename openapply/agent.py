@@ -1250,6 +1250,8 @@ class AgentBrowser:
 
 
 SIGN_IN_BUTTON = re.compile(r"^\s*(sign in|log ?in|continue|next|verify|submit code)\s*$", re.I)
+# Workday's newer sign-in box offers Google, LinkedIn, Apple and email; only the email way is used.
+EMAIL_SIGN_IN = re.compile(r"^\s*(sign in|log ?in|continue) with (e-?mail|email address)\s*$", re.I)
 SWITCH_TO_SIGN_IN = re.compile(r"^\s*(sign in|log ?in|already have an account\??( sign in)?)\s*$", re.I)
 CODE_PAGE = re.compile(r"verification code|enter (the |your )?(code|otp|passcode)|one[- ]time (pass)?code|"
                        r"verify your (email|account)|(sent|emailed) (you )?(a|an|the) (code|link|verification)|"
@@ -1338,12 +1340,19 @@ class SignIn:
 
     def _wait_for_form(self, pg, frame, seconds: float = 15) -> int:
         """After pressing Sign In, wait for its form (Workday draws it slowly, sometimes in a pop-up).
-        Returns how many password boxes show."""
+        When the box offers several ways in (Google, LinkedIn, email), pick email. Returns how many
+        password boxes show."""
         self._settle(pg)
+        picked = False
         for _ in range(int(seconds * 2)):
             n = frame.locator("input[type=password]:visible").count()
             if n or self._first(frame, EMAIL_BOX) is not None:
                 return n
+            if not picked and self._press(frame, EMAIL_SIGN_IN):
+                picked = True
+                self.log("  chose Sign in with email")
+                self._settle(pg)
+                continue
             pg.wait_for_timeout(500)
         return 0
 
@@ -1384,6 +1393,10 @@ class SignIn:
             self._wait_for_form(pg, frame)
             pw = frame.locator("input[type=password]:visible")
         n = pw.count()
+        if n == 0 and self._first(frame, EMAIL_BOX) is None and self._press(frame, EMAIL_SIGN_IN):
+            self.log("  chose Sign in with email")  # the ways-in box is already open
+            n = self._wait_for_form(pg, frame)
+            pw = frame.locator("input[type=password]:visible")
         if n == 0 and self._first(frame, EMAIL_BOX) is None and self._press(frame, SWITCH_TO_SIGN_IN):
             self.log("  pressed Sign In")  # a page that only shows a Sign In button
             n = self._wait_for_form(pg, frame)
