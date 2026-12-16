@@ -27,7 +27,7 @@ openapply = "openapply.cli:main"
 include = ["openapply*"]
 
 [tool.setuptools.package-data]
-openapply = ["data/*.yaml", "templates/*.html"]
+openapply = ["data/*.yaml", "data/fonts/*", "templates/*.html"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -102,7 +102,7 @@ agent:
   # reorder = your words, with what the job asks for first; reword = also the kit's checked
   # rewordings; off = always upload your own PDF.
   tailored_resume: reorder
-  resume_page_size: Letter  # or A4
+  resume_page_size: auto  # auto = the same size as your own PDF; or A4 / Letter
   sign_in:
     # Save your job-site login with `openapply creds set` (it goes into your Mac's Keychain,
     # never into this file). The agent then signs in by itself on Workday, Greenhouse and other

@@ -304,13 +304,40 @@ fields your settings answer and uses no model.
 
 ### A resume made for each job
 
-When the apply agent fills a form, it uploads a copy of your resume arranged for that job: in each role and project the bullets that match the posting come first, the best-matching projects come first, and in each skills line the skills the posting names come first. It never adds a word: every line is yours (a check refuses the PDF otherwise), and the PDF is real text that application sites can read. It works from `profile/resume.md`. Markdown with `## Experience`-style sections works best; the plain text the Setup page copies out of your PDF works too (it finds the sections, jobs and bullets itself), so check the first PDF by eye. If it can't find any sections, it says so and uploads your own PDF.
+When the apply agent fills a form, it uploads a copy of your resume arranged for that job: in each role and project the first bullet stays put and the rest follow in order of match, the best-matching projects come first, and in each skills line the skills the posting names come first. It never adds a word: every line is yours (a check refuses the PDF otherwise), and the PDF is real text that application sites can read.
+
+The copy is laid out like a LaTeX resume: CMU Serif (shipped with OpenApply, so nothing to install), a centred name, ruled section titles, and dates and places flush right. It uses the same page size as your own PDF (`resume_upload`) and shrinks a little if needed so it fits in as many pages.
+
+It works from your resume file. Markdown gives the best result:
+
+```markdown
+# Your Name
+City | email | linkedin.com/in/you
+
+## Work Experience
+
+### Data Scientist | March 2026 – November 2026
+Example Inc. | *Remote*
+- What you did, with a number.
+
+## Projects
+
+### **Project:** what it is | github/project
+- What it does.
+
+## Technical Skills
+**Languages:** Python, SQL, Go
+```
+
+`A | B` puts B flush right, `**bold**` and `*italic*` work. Plain text copied out of a PDF (what the Setup page saves) works too, so check the first PDF by eye. If it finds no sections, it says so and uploads your own PDF.
 
 ```bash
 openapply tailor "openai applied ai"     # make it for one job and see what changed
 ```
 
-The PDF and its text land in the job's kit folder (`data/kits/<job>/resume/`). Set `agent.tailored_resume` to `reword` to also use the kit's model rewordings (only ones that pass the honesty check: no number or skill that isn't on your resume), or `off` to always upload your own PDF. `agent.resume_page_size` is `Letter` or `A4`.
+The PDF and its text land in the job's kit folder (`data/kits/<job>/resume/`). Set `agent.tailored_resume` to `reword` to also use the kit's model rewordings (only ones that pass the honesty check: no number or skill that isn't on your resume), or `off` to always upload your own PDF. `agent.resume_page_size` is `auto` (your PDF's size), `A4` or `Letter`.
+
+With several resumes, give each a track in `config.yaml` (its Markdown file, your PDF of it, and the job titles it's for); each job is matched and tailored with the resume whose titles fit it.
 
 ### Optional: let the agent sign in for you
 

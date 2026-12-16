@@ -202,6 +202,12 @@ def relevance(text: str, job_skills: set[str], job_words: set[str], extra_skills
     return 3 * len(skills & job_skills) + 0.15 * len(words & job_words) + (0.5 if re.search(r"\d", text) else 0)
 
 
+def _plain(heading: str) -> str:
+    """'**FinSight:** LLM work | github/finsight' -> 'FinSight: LLM work' for messages."""
+    left = heading.split(" | ")[0]
+    return re.sub(r"[*]", "", left.split(" (")[0]).strip()
+
+
 def _stable_sort(items, key):
     return [x for _, _, x in sorted(((-key(x), i, x) for i, x in enumerate(items)), key=lambda t: (t[0], t[1]))]
 
@@ -223,9 +229,11 @@ def tailor(doc: Doc, job: Job, *, rewordings: dict[str, str] | None = None,
                 new = [rewordings.get(b, b) for b in bullets]
                 reworded += sum(1 for a, b in zip(bullets, new) if a != b)
                 bullets = new
-            ordered = _stable_sort(bullets, score)
+            # the first bullet says what the role or project was and later ones lean on it
+            # ("Used it on..."), so it stays first; the rest go in order of match
+            ordered = bullets[:1] + _stable_sort(bullets[1:], score)
             if ordered != bullets and e.heading:
-                changes.append(f"put the bullets that match first under {e.heading.split('(')[0].strip()}")
+                changes.append(f"put the bullets that match first under {_plain(e.heading)}")
             lines = list(e.lines)
             if "skill" in kind:
                 lines = [_skills_line(l, skills, extra_skills) for l in lines]
@@ -272,6 +280,12 @@ def _split_items(text: str) -> list[str]:
     return items
 
 
+def _skill_items(line: str) -> tuple[str, list[str]] | None:
+    """'**Languages:** Python, SQL' -> ('**Languages:** ', ['Python', 'SQL']) sorted, to compare orders."""
+    m = re.match(r"^(\**[^:]{1,40}:\**\s*)(.+)$", line)
+    return (m.group(1).strip(), sorted(_split_items(m.group(2)))) if m else None
+
+
 def only_your_words(tailored: Doc, original: Doc, rewordings: dict[str, str] | None = None) -> list[str]:
     """Every line of the tailored resume must be yours, a rewording that passed the check, or one of
     your skills lines with its items reordered. Returns lines that break that rule (should be none)."""
@@ -283,14 +297,14 @@ def only_your_words(tailored: Doc, original: Doc, rewordings: dict[str, str] | N
             mine.add(e.heading)
             mine.update(e.lines)
             mine.update(e.bullets)
-            skills_items += [sorted(_split_items(l.split(":", 1)[1])) for l in e.lines if ":" in l]
+            skills_items += [_skill_items(l) for l in e.lines if _skill_items(l)]
     bad = []
     for sec in tailored.sections:
         for e in sec.entries:
             for item in [e.heading] + e.lines + e.bullets:
                 if item in mine or item in allowed:
                     continue
-                if ":" in item and sorted(_split_items(item.split(":", 1)[1])) in skills_items:
+                if _skill_items(item) and _skill_items(item) in skills_items:
                     continue
                 bad.append(item)
     return bad
@@ -299,61 +313,126 @@ def only_your_words(tailored: Doc, original: Doc, rewordings: dict[str, str] | N
 # ---- drawing ------------------------------------------------------------------------
 
 CSS = """
-@page { size: %(size)s; margin: 0.5in 0.55in; }
-body { font-family: Helvetica, Arial, sans-serif; font-size: 10.2pt; line-height: 1.32; color: #111; margin: 0; }
-h1 { font-size: 19pt; margin: 0 0 2px; letter-spacing: .2px; }
-.contact { font-size: 9.6pt; color: #333; margin: 0 0 2px; }
-h2 { font-size: 11pt; text-transform: uppercase; letter-spacing: .6px; border-bottom: 1px solid #999;
-     margin: 11px 0 4px; padding-bottom: 1px; }
-h3 { font-size: 10.4pt; margin: 6px 0 1px; }
-p { margin: 1px 0; }
-ul { margin: 1px 0 3px 16px; padding: 0; }
-li { margin: 0 0 1.5px; }
+%(fonts)s
+@page { size: %(size)s; margin: 20pt 35pt 14pt 38pt; }
+body { font-family: "CMU Serif", "Latin Modern Roman", "Computer Modern", "Times New Roman", serif;
+       font-size: 10pt; line-height: 10.45pt; color: #000; margin: 0; word-spacing: -.6pt;
+       font-kerning: normal; font-variant-ligatures: common-ligatures; }
+.tilde { font-family: "Times New Roman", Times, serif; }
+h1 { text-align: center; font-size: 20.5pt; line-height: 21pt; font-weight: 700; margin: 0; }
+.contact { text-align: center; font-size: 8pt; line-height: 9.5pt; margin: 0 0 1pt; }
+h2 { font-size: 12pt; line-height: 12.5pt; font-weight: 700; margin: 2.5pt 0 1.5pt; padding: 0 0 .5pt;
+     border-bottom: .5pt solid #000; }
+.row { display: flex; justify-content: space-between; align-items: baseline; gap: 10pt; margin: 0; }
+.row .r { white-space: nowrap; text-align: right; }
+.head { margin-top: 1pt; }
+.head .l.plain { font-weight: 700; }
+p { margin: 0; text-align: justify; }
+ul { margin: 0 0 0 -2.4pt; padding-left: 12.3pt; list-style: none; }
+li::before { content: "\\2022"; position: absolute; margin-left: -10.5pt; font-size: 8pt; }
+li { margin: .5pt 0 0; text-align: justify; padding-left: 1pt; }
 """
 
 
 def _inline(text: str) -> str:
     t = html.escape(text)
     t = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", t)
-    return re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<em>\1</em>", t)
+    t = re.sub(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)", r"<em>\1</em>", t)
+    return t.replace("~", "<span class='tilde'>~</span>")  # CMU Serif draws ASCII ~ as a raised accent
+
+
+def _fonts_css() -> str:
+    """The CMU Serif files that ship with OpenApply, inlined so the PDF needs no network or installed font."""
+    import base64
+    folder = Path(__file__).parent / "data" / "fonts"
+    css = []
+    for weight in (500, 700):
+        for style in ("roman", "italic"):
+            f = folder / f"cmu-serif-{weight}-{style}.woff2"
+            if f.exists():
+                data = base64.b64encode(f.read_bytes()).decode()
+                css.append(f'@font-face {{ font-family: "CMU Serif"; font-weight: {400 if weight == 500 else 700}; '
+                           f'font-style: {"italic" if style == "italic" else "normal"}; '
+                           f'src: url(data:font/woff2;base64,{data}) format("woff2"); }}')
+    return "\n".join(css)
+
+
+def _row(text: str, cls: str) -> str:
+    """'Data Scientist | March 2026 – Present' -> the left part and, flush right, the part after the last ' | '."""
+    left, _, right = text.rpartition(" | ") if " | " in text else (text, "", "")
+    plain = "" if "**" in left else " plain"
+    return (f"<div class='row {cls}'><span class='l{plain if cls == 'head' else ''}'>{_inline(left)}</span>"
+            f"<span class='r'>{_inline(right)}</span></div>")
 
 
 def to_html(doc: Doc, page_size: str = "Letter") -> str:
+    """The resume laid out like a LaTeX one: centred name, ruled section titles, dates flush right."""
     out = ["<!DOCTYPE html><html><head><meta charset='utf-8'>",
            f"<title>{html.escape(doc.name or 'Resume')}</title>",
-           f"<style>{CSS % {'size': page_size}}</style></head><body>"]
+           f"<style>{CSS % {'size': page_size, 'fonts': _fonts_css()}}</style></head><body>"]
     if doc.name:
         out.append(f"<h1>{html.escape(doc.name)}</h1>")
     out += [f"<p class='contact'>{_inline(l)}</p>" for l in doc.header]
     for sec in doc.sections:
         out.append(f"<h2>{html.escape(sec.title)}</h2>")
         for e in sec.entries:
+            lines = list(e.lines)
             if e.heading:
-                out.append(f"<h3>{_inline(e.heading)}</h3>")
-            out += [f"<p>{_inline(l)}</p>" for l in e.lines]
+                out.append(_row(e.heading, "head"))
+                if lines and " | " in lines[0]:  # the line under a role: company | place
+                    out.append(_row(lines.pop(0), "sub"))
+            out += [f"<p>{_inline(l)}</p>" for l in lines]
             if e.bullets:
                 out.append("<ul>" + "".join(f"<li>{_inline(b)}</li>" for b in e.bullets) + "</ul>")
     out.append("</body></html>")
     return "\n".join(out)
 
 
-def print_pdf(html_path: Path, pdf_path: Path, timeout: int = 120) -> None:
-    """Draw the HTML into a PDF with headless Chromium, in a separate process."""
-    r = subprocess.run([sys.executable, "-m", "openapply.resume_pdf", str(html_path), str(pdf_path)],
+def print_pdf(html_path: Path, pdf_path: Path, max_pages: int = 0, timeout: int = 120) -> None:
+    """Draw the HTML into a PDF with headless Chromium, in a separate process. With max_pages, shrink
+    the page a little (down to 88%) until it fits in that many pages, as your own PDF does."""
+    r = subprocess.run([sys.executable, "-m", "openapply.resume_pdf", str(html_path), str(pdf_path), str(max_pages)],
                        capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0 or not pdf_path.exists():
         last = (r.stderr or r.stdout or "").strip().splitlines()[-1:] or ["unknown error"]
         raise RuntimeError(f"couldn't make the PDF: {last[0][:200]}")
 
 
-def _print_main(html_path: str, pdf_path: str) -> None:
+def page_count(pdf: Path) -> int:
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(str(pdf)).pages)
+    except Exception:
+        return 0
+
+
+def page_size_of(pdf: Path) -> str:
+    """'A4' or 'Letter' (or '<w>pt <h>pt'), read from your own PDF so the copy matches it."""
+    try:
+        from pypdf import PdfReader
+        box = PdfReader(str(pdf)).pages[0].mediabox
+        w, h = round(float(box.width)), round(float(box.height))
+    except Exception:
+        return "Letter"
+    if abs(w - 595) <= 3 and abs(h - 842) <= 3:
+        return "A4"
+    if abs(w - 612) <= 3 and abs(h - 792) <= 3:
+        return "Letter"
+    return f"{w}pt {h}pt"
+
+
+def _print_main(html_path: str, pdf_path: str, max_pages: int = 0) -> None:
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
         b = p.chromium.launch(headless=True)
         try:
             page = b.new_page()
             page.set_content(Path(html_path).read_text(encoding="utf-8"), wait_until="load")
-            page.pdf(path=pdf_path, prefer_css_page_size=True, print_background=False)
+            page.evaluate("document.fonts.ready.then(() => true)")
+            for scale in (1.0, 0.97, 0.94, 0.91, 0.88):
+                page.pdf(path=pdf_path, prefer_css_page_size=True, print_background=False, scale=scale)
+                if not max_pages or page_count(Path(pdf_path)) in range(1, max_pages + 1):
+                    break
         finally:
             b.close()
 
@@ -366,14 +445,19 @@ def file_name(name: str) -> str:
 
 
 def build(resume_md: Path, job: Job, out_dir: Path, *, mode: str = "reorder", name: str = "",
-          extra_skills: dict | None = None, page_size: str = "Letter", draw=print_pdf) -> tuple[Path, list[str]]:
-    """Write the tailored resume (.md, .html, .pdf) into out_dir. Returns the PDF and what changed."""
+          extra_skills: dict | None = None, page_size: str = "auto", like: Path | None = None,
+          draw=print_pdf) -> tuple[Path, list[str]]:
+    """Write the tailored resume (.md, .html, .pdf) into out_dir. Returns the PDF and what changed.
+    like: your own PDF of this resume; the copy uses its page size and fits in as many pages."""
     if mode not in MODES or mode == "off":
         raise ValueError(f"tailored resume mode must be reorder or reword, not {mode!r}")
-    if resume_md.suffix.lower() not in (".md", ".txt"):
-        raise ValueError("tailoring needs your resume as Markdown (profile/resume.md); "
-                         "the Setup page makes one from your PDF")
-    text = resume_md.read_text(encoding="utf-8")
+    if resume_md.suffix.lower() not in (".md", ".txt", ".pdf"):
+        raise ValueError(f"tailoring needs your resume as a PDF, .md or .txt file, not {resume_md.name}")
+    if resume_md.suffix.lower() == ".pdf":
+        from .resume import read_text
+        text = read_text(resume_md)  # the PDF's own text; from_plain() finds its sections
+    else:
+        text = resume_md.read_text(encoding="utf-8")
     original = read_resume(text)
     plain = not parse(text).sections
     if not original.sections:
@@ -391,9 +475,13 @@ def build(resume_md: Path, job: Job, out_dir: Path, *, mode: str = "reorder", na
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "resume.md").write_text(to_markdown(tailored), encoding="utf-8")
     html_path = out_dir / "resume.html"
+    own = like if like and like.suffix.lower() == ".pdf" and like.exists() else (
+        resume_md if resume_md.suffix.lower() == ".pdf" else None)
+    if page_size.lower() == "auto":
+        page_size = page_size_of(own) if own else "Letter"
     html_path.write_text(to_html(tailored, page_size), encoding="utf-8")
     pdf = out_dir / file_name(name or original.name)
-    draw(html_path, pdf)
+    draw(html_path, pdf, max_pages=page_count(own) if own else 0)
     unreadable = readable_problem(pdf, tailored.name)
     if unreadable:
         pdf.unlink(missing_ok=True)
@@ -419,7 +507,8 @@ def readable_problem(pdf: Path, name: str) -> str | None:
     return None
 
 
-def tailored_for(kit_dir: Path | None, resume_md: Path, job: Job, cfg, log=print) -> Path | None:
+def tailored_for(kit_dir: Path | None, resume_md: Path, job: Job, cfg, log=print,
+                 like: Path | None = None) -> Path | None:
     """The tailored PDF for this job, made if it's missing or older than your resume. None: use your own."""
     mode = str((cfg.agent.get("tailored_resume") if hasattr(cfg, "agent") else None) or "reorder").lower()
     if mode == "off" or not kit_dir:
@@ -431,11 +520,12 @@ def tailored_for(kit_dir: Path | None, resume_md: Path, job: Job, cfg, log=print
     name = str(cfg.profile.get("name") or "")
     pdf = out / file_name(name)
     try:
-        if pdf.exists() and pdf.stat().st_mtime >= resume_md.stat().st_mtime:
+        newest = max(resume_md.stat().st_mtime, Path(__file__).stat().st_mtime)  # remade after an update
+        if pdf.exists() and pdf.stat().st_mtime >= newest:
             return pdf
         pdf, changes = build(resume_md, job, out, mode=mode, name=name,
                              extra_skills=cfg.search.get("extra_skills"),
-                             page_size=str(cfg.agent.get("resume_page_size") or "Letter"))
+                             page_size=str(cfg.agent.get("resume_page_size") or "auto"), like=like)
         log("  made a resume for this job: " + ("; ".join(changes) if changes else "no reordering needed"))
         return pdf
     except Exception as e:
@@ -443,5 +533,5 @@ def tailored_for(kit_dir: Path | None, resume_md: Path, job: Job, cfg, log=print
         return None
 
 
-if __name__ == "__main__":  # python -m openapply.resume_pdf in.html out.pdf
-    _print_main(sys.argv[1], sys.argv[2])
+if __name__ == "__main__":  # python -m openapply.resume_pdf in.html out.pdf [max_pages]
+    _print_main(sys.argv[1], sys.argv[2], int(sys.argv[3]) if len(sys.argv) > 3 else 0)

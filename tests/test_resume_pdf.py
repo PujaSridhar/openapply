@@ -17,6 +17,7 @@ Cloud & MLOps: AWS (Lambda, S3), Docker, Kubernetes
 ## Experience
 ### Engineer, Acme (2023 - 2025)
 - Built a Java billing service handling 2M invoices a month
+- Wrote the team's onboarding guide
 - Shipped a PyTorch ranking model on Kubernetes that lifted clicks 12%
 
 ## Projects
@@ -48,7 +49,8 @@ def test_tailor_only_reorders_your_own_lines():
     d = doc()
     t, changes = rp.tailor(d, JOB)
     exp = t.sections[1].entries[0].bullets
-    assert exp[0].startswith("Shipped a PyTorch")  # the matching bullet first
+    assert exp[0].startswith("Built a Java")  # the first bullet stays first: later ones may lean on it
+    assert exp[1].startswith("Shipped a PyTorch")  # then the matching bullet
     assert [e.heading for e in t.sections[2].entries] == ["RAG search", "Recipe app"]
     assert t.sections[0].entries[0].lines[1].startswith("Cloud & MLOps: Kubernetes")
     assert "AWS (Lambda, S3)" in t.sections[0].entries[0].lines[1]  # brackets kept whole
@@ -72,7 +74,7 @@ def write_resume(tmp_path):
     return p
 
 
-def fake_draw(html_path, pdf):
+def fake_draw(html_path, pdf, max_pages=0):
     assert "<h1>Alex Example</h1>" in Path(html_path).read_text()
     pdf.write_bytes(b"%PDF-1.4 fake")
 
@@ -87,7 +89,7 @@ def test_build_writes_the_files(tmp_path, monkeypatch):
 
 def test_build_refuses_a_pdf_resume_and_unreadable_output(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
-        rp.build(tmp_path / "resume.pdf", JOB, tmp_path / "out", draw=fake_draw)
+        rp.build(tmp_path / "resume.docx", JOB, tmp_path / "out", draw=fake_draw)
     monkeypatch.setattr(rp, "readable_problem", lambda pdf, name: "the PDF's text couldn't be read back")
     with pytest.raises(RuntimeError):
         rp.build(write_resume(tmp_path), JOB, tmp_path / "out", draw=fake_draw)
@@ -175,3 +177,59 @@ def test_build_works_from_a_plain_text_resume(tmp_path, monkeypatch):
     (tmp_path / "bare.md").write_text("Just a name\nand a line\n")
     with pytest.raises(ValueError, match="## Experience"):
         rp.build(tmp_path / "bare.md", JOB, tmp_path / "out2", draw=fake_draw)
+
+
+LATEX_STYLE = """# Alex Example
+Pune, India | alex@example.com
+
+## Technical Skills
+**Languages:** Python, Java, SQL, Go
+
+## Work Experience
+
+### Engineer | 2023 – 2025
+Acme | *Pune, India*
+- Built a Java billing service handling 2M invoices a month
+- Used it to cut month-end close from ~5 days to 2
+- Shipped a PyTorch ranking model on Kubernetes that lifted clicks 12%
+
+## Projects
+
+### **RAG search:** a search tool | github/rag
+- Built a RAG search over 40k documents with PyTorch embeddings
+"""
+
+
+def test_latex_style_rows_bold_labels_and_layout():
+    d = rp.parse(LATEX_STYLE)
+    t, changes = rp.tailor(d, JOB)
+    assert t.sections[0].entries[0].lines[0] == "**Languages:** Python, Go, Java, SQL" or \
+        t.sections[0].entries[0].lines[0].startswith("**Languages:** ")
+    assert rp.only_your_words(t, d) == []
+    assert t.sections[1].entries[0].bullets[0].startswith("Built a Java")  # first bullet stays first
+    page = rp.to_html(t, "A4")
+    assert "size: A4" in page and "font-family: \"CMU Serif\"" in page and "data:font/woff2;base64," in page
+    assert "<span class='l plain'>Engineer</span><span class='r'>2023 – 2025</span>" in page
+    assert "<span class='l'>Acme</span><span class='r'><em>Pune, India</em></span>" in page
+    assert "<strong>RAG search:</strong> a search tool</span><span class='r'>github/rag</span>" in page
+    assert "<span class='tilde'>~</span>5 days" in page
+    assert any("under Engineer" in c for c in changes)
+
+
+def test_copy_matches_your_own_pdf_size_and_page_count(tmp_path, monkeypatch):
+    from pypdf import PdfWriter
+    own = tmp_path / "mine.pdf"
+    w = PdfWriter()
+    w.add_blank_page(width=595.3, height=841.9)
+    w.write(str(own))
+    assert rp.page_size_of(own) == "A4" and rp.page_count(own) == 1
+    monkeypatch.setattr(rp, "readable_problem", lambda pdf, name: None)
+    seen = {}
+
+    def draw(html_path, pdf, max_pages=0):
+        seen["page"], seen["max"] = Path(html_path).read_text(), max_pages
+        pdf.write_bytes(b"%PDF-1.4 fake")
+
+    (tmp_path / "r.md").write_text(LATEX_STYLE)
+    rp.build(tmp_path / "r.md", JOB, tmp_path / "out", like=own, draw=draw)
+    assert "size: A4" in seen["page"] and seen["max"] == 1

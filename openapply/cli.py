@@ -348,7 +348,7 @@ def _apply_agent(cfg, db, uid, browser):
         print(f"Using your '{track['name']}' resume")
     print(f"Apply agent: {job.title} at {job.company}. It fills the form and stops before Submit.")
     from .resume_pdf import tailored_for
-    tailored = tailored_for(kit_dir, Path(track["resume_file"]), job, cfg)
+    tailored = tailored_for(kit_dir, Path(track["resume_file"]), job, cfg, like=track.get("resume_upload"))
     if tailored:
         track = {**track, "resume_upload": tailored}
     result = fill_job(browser, cfg, db, job, track=track, resume=resume, answers=load_answers(kit_dir))
@@ -468,7 +468,8 @@ def cmd_tailor(args):
     try:
         pdf, changes = build(Path(track["resume_file"]), job, kit_dir / "resume", mode=mode,
                              name=str(cfg.profile.get("name") or ""), extra_skills=cfg.search.get("extra_skills"),
-                             page_size=str(cfg.agent.get("resume_page_size") or "Letter"))
+                             page_size=str(cfg.agent.get("resume_page_size") or "auto"),
+                             like=track.get("resume_upload"))
     except (ValueError, RuntimeError) as e:
         sys.exit(f"Couldn't make the resume: {e}")
     print(f"Resume for {job.title} at {job.company}: {pdf}")
