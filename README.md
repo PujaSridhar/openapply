@@ -304,7 +304,7 @@ fields your settings answer and uses no model.
 
 ### A resume made for each job
 
-When the apply agent fills a form, it uploads a copy of your resume arranged for that job: in each role and project the bullets that match the posting come first, the best-matching projects come first, and in each skills line the skills the posting names come first. It never adds a word: every line is yours (a check refuses the PDF otherwise), and the PDF is real text that application sites can read. It needs your resume as Markdown with `## ` sections (`profile/resume.md`; the Setup page makes one from your PDF).
+When the apply agent fills a form, it uploads a copy of your resume arranged for that job: in each role and project the bullets that match the posting come first, the best-matching projects come first, and in each skills line the skills the posting names come first. It never adds a word: every line is yours (a check refuses the PDF otherwise), and the PDF is real text that application sites can read. It works from `profile/resume.md`. Markdown with `## Experience`-style sections works best; the plain text the Setup page copies out of your PDF works too (it finds the sections, jobs and bullets itself), so check the first PDF by eye. If it can't find any sections, it says so and uploads your own PDF.
 
 ```bash
 openapply tailor "openai applied ai"     # make it for one job and see what changed

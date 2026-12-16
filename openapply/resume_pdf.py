@@ -82,6 +82,96 @@ def parse(md: str) -> Doc:
     return doc
 
 
+# Section names a resume uses, so text copied out of a PDF (no "## " marks) can be read too.
+SECTION_NAMES = re.compile(
+    r"^(professional |career |executive )?(summary|profile|objective|about( me)?)"
+    r"|^(work |professional |industry |relevant |research |volunteer |leadership )?(experience|employment( history)?)"
+    r"|^(technical |core |key )?(skills|competencies|expertise)( (and|&) (tools|technologies|interests))?"
+    r"|^(selected |academic |personal |key |side |notable )?projects"
+    r"|^(education|academics?)( (and|&) (training|certifications?))?"
+    r"|^(licenses (and|&) )?certifications?( (and|&) (awards|licenses|courses))?"
+    r"|^(publications|patents|awards( (and|&) (honors|achievements))?|honors( (and|&) awards)?|achievements"
+    r"|leadership( (and|&) activities)?|activities|interests|languages|volunteering|open source( contributions)?"
+    r"|(relevant )?coursework|extracurriculars?( activities)?|research)$", re.I)
+LABEL = re.compile(r"^[^:.]{2,40}:\s")  # "Languages: Python, ..." starts a new skills line
+BULLET = re.compile(r"^\s*[-*\u2022\u25cf\u25aa\u25e6\u2023\u2219\u00b7\u2013\u27a2\u2043\uf0b7\uf0a7\uf076]\s*")
+
+
+def _plain_heading(line: str) -> str | None:
+    """'EXPERIENCE', 'Work Experience:' -> the section name; anything else -> None."""
+    t = re.sub(r"\s+", " ", line.strip().rstrip(":").strip())
+    if 2 < len(t) <= 45 and SECTION_NAMES.match(t):
+        return t.title() if t.isupper() else t
+    return None
+
+
+def from_plain(text: str) -> str:
+    """Resume text taken out of a PDF -> the Markdown that parse() reads. Only adds marks
+    ('# ', '## ', '### ', '- ') and joins lines the PDF wrapped; every word stays yours."""
+    lines = [re.sub(r"\s+", " ", l).strip() for l in text.replace("\r", "").split("\n")]
+    lines = [l for l in lines if l]
+    if not lines:
+        return ""
+    lengths = sorted(len(l) for l in lines)
+    width = lengths[int(0.9 * (len(lengths) - 1))]  # the right margin; a long link can run past it
+
+    def wrapped(prev: str, line: str) -> bool:
+        """The line before ran to the margin: this line's first word wouldn't have fit on it."""
+        first = line.split(" ", 1)[0]
+        return len(prev) + 1 + len(first) > width
+    out: list[str] = []
+    name_done = section = False
+    in_bullets = False  # the current entry has bullets
+    prev = ""
+    for line in lines:
+        if not name_done:
+            out.append(f"# {line}")
+            name_done, prev = True, line
+            continue
+        title = _plain_heading(line)
+        if title:
+            out += ["", f"## {title}"]
+            section, in_bullets, prev = True, False, line
+            continue
+        if not section:
+            out.append(line)
+            prev = line
+            continue
+        b = BULLET.match(line)
+        body = line[b.end():].strip() if b else line
+        if b and body:
+            out.append(f"- {body}")
+            in_bullets = True
+        elif out[-1] and not out[-1].startswith("#") and not LABEL.match(line) and (
+                line[:1].islower() or line[:1] in "([{%&+" or prev.endswith((",", "&", "-", "/", "("))
+                or (wrapped(prev, line) and not prev.endswith((".", "!", "?")))):
+            # the PDF wrapped this line; "non-" + "technical" joins back without a space
+            out[-1] += body if prev.endswith("-") and not prev.endswith(" -") else " " + body
+        elif in_bullets:
+            out += ["", f"### {body}"]  # a new job or project after the last one's bullets
+            in_bullets = False
+        else:
+            out.append(body)
+        prev = line
+    # a plain line right before a job's first bullet is that job's heading
+    fixed: list[str] = []
+    for i, l in enumerate(out):
+        nxt = out[i + 1] if i + 1 < len(out) else ""
+        if l and not l.startswith(("#", "- ")) and nxt.startswith("- ") and (not fixed or fixed[-1].startswith("## ") or fixed[-1] == ""):
+            fixed += [f"### {l}"]
+        else:
+            fixed.append(l)
+    return "\n".join(fixed) + "\n"
+
+
+def read_resume(text: str) -> Doc:
+    """Your resume.md as a Doc, whether it has Markdown headings or is plain text from a PDF."""
+    doc = parse(text)
+    if not doc.sections:
+        doc = parse(from_plain(text))
+    return doc
+
+
 def to_markdown(doc: Doc) -> str:
     out = []
     if doc.name:
@@ -283,13 +373,18 @@ def build(resume_md: Path, job: Job, out_dir: Path, *, mode: str = "reorder", na
     if resume_md.suffix.lower() not in (".md", ".txt"):
         raise ValueError("tailoring needs your resume as Markdown (profile/resume.md); "
                          "the Setup page makes one from your PDF")
-    original = parse(resume_md.read_text(encoding="utf-8"))
+    text = resume_md.read_text(encoding="utf-8")
+    original = read_resume(text)
+    plain = not parse(text).sections
     if not original.sections:
-        raise ValueError(f"{resume_md.name} has no '## ' sections to work with")
+        raise ValueError(f"couldn't find sections like Experience or Projects in {resume_md}. "
+                         "Put '## ' before each section name there (for example '## Experience') and try again")
     rewordings = None
     if mode == "reword" and (out_dir.parent / "rewordings.json").exists():
         rewordings = json.loads((out_dir.parent / "rewordings.json").read_text(encoding="utf-8"))
     tailored, changes = tailor(original, job, rewordings=rewordings, extra_skills=extra_skills)
+    if plain:
+        changes.insert(0, f"read {resume_md.name} as plain text from your PDF and worked out its sections and bullets")
     bad = only_your_words(tailored, original, rewordings)
     if bad:  # can't happen by construction; refuse rather than upload words you didn't write
         raise RuntimeError(f"the tailored resume had {len(bad)} line(s) not from your resume; kept your own PDF")
