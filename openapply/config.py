@@ -79,6 +79,7 @@ DEFAULTS: dict[str, Any] = {
     # The daily autopilot (openapply autopilot; openapply schedule sets it up each morning).
     "autopilot": {
         "per_day": 10,          # most jobs waiting in your queue at once
+        "per_company": 2,       # most from one company at once (0 = no limit)
         "min_score": None,      # blank = search.min_score
         "fill": "dashboard",    # dashboard = you press Fill all; morning = fill right after the morning run
         "notify": True,         # a Mac notification when new jobs are queued

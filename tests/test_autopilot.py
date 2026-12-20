@@ -298,3 +298,17 @@ def test_site_search_counts_say_what_they_are(world, monkeypatch):
     finder.find_jobs(db, cfg, log=lines.append, session=object())
     assert any("3 match your titles (searched on the site)" in x for x in lines)
     assert not any("3 open" in x for x in lines)
+
+
+def test_one_company_cant_fill_the_queue(world):
+    cfg, db, jobs, _ = world
+    cfg.data["autopilot"].update(per_day=4, per_company=2)
+    amazon = [job(20 + i, source="sites", company=name, url=f"https://www.amazon.jobs/en/jobs/{i}")
+              for i, name in enumerate(["Amazon.com Services LLC", "ADCI - Karnataka", "Amazon Dev Center", "AWS"])]
+    db.upsert_jobs(amazon)
+    for j in amazon:
+        db.save_score(j.uid, Score(total=99, passed_filters=True), "h")
+    added, _ = ap.top_up(db, cfg, log=lambda *a: None, prepare_fn=fake_prepare)
+    assert sum(1 for u in added if u.startswith("sites:")) == 2 and len(added) == 4
+    assert ap.company_key("sites", "ADCI - Karnataka", "https://www.amazon.jobs/x") == "amazon.jobs"
+    assert ap.company_key("greenhouse", "Stripe", "https://stripe.com/jobs/1") == "stripe"

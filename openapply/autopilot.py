@@ -20,6 +20,7 @@ from xml.sax.saxutils import escape
 
 DEFAULTS = {
     "per_day": 10,       # most jobs waiting in the queue at once; the morning run tops it up to this
+    "per_company": 2,    # most jobs from one company in the queue at once (0 = no limit)
     "min_score": None,   # blank = your search.min_score
     "fill": "dashboard",  # dashboard = you press Fill all; morning = fill right after the morning run
     "notify": True,      # a Mac notification when new jobs are queued
@@ -48,23 +49,57 @@ def settings(cfg) -> dict:
         s["per_day"] = max(0, min(50, int(s["per_day"])))
     except (TypeError, ValueError):
         s["per_day"] = DEFAULTS["per_day"]
+    try:
+        s["per_company"] = max(0, int(s["per_company"]))
+    except (TypeError, ValueError):
+        s["per_company"] = DEFAULTS["per_company"]
     if s.get("min_score") in (None, ""):
         s["min_score"] = int(cfg.search.get("min_score") or 50)
     s["fill"] = "morning" if str(s.get("fill")).lower() == "morning" else "dashboard"
     return s
 
 
-def pick(db, cfg, room: int, min_score: int) -> list[str]:
-    """Your best matches not yet queued, applied to, skipped, or already tried with Apply."""
+def company_key(source: str, company: str, url: str) -> str:
+    """One company, however its postings name it: Amazon's own site lists jobs under several legal names
+    (Amazon.com Services LLC, ADCI - Karnataka...), so a company site counts by its web address."""
+    if source == "sites":
+        from urllib.parse import urlparse
+        host = (urlparse(url or "").hostname or "").lower()
+        if host:
+            parts = host.split(".")
+            return ".".join(parts[-2:]) if len(parts) >= 2 else host
+    return (company or "").strip().lower()
+
+
+def pick(db, cfg, room: int, min_score: int, per_company: int = 0) -> list[str]:
+    """Your best matches not yet queued, applied to, skipped, or already tried with Apply; at most
+    `per_company` from one company in the queue at once, so one big employer doesn't fill it."""
     if room <= 0:
         return []
     rows = db.conn.execute(
-        """SELECT j.uid FROM jobs j JOIN scores s ON s.uid=j.uid JOIN applications a ON a.uid=j.uid
+        """SELECT j.uid, j.source, j.company, j.url FROM jobs j JOIN scores s ON s.uid=j.uid
+           JOIN applications a ON a.uid=j.uid
            WHERE j.active=1 AND s.passed=1 AND s.total>=? AND a.status IN ('new','shortlisted','kit_ready')
              AND j.uid NOT IN (SELECT uid FROM queue)
              AND j.uid NOT IN (SELECT uid FROM events WHERE kind='agent' AND uid IS NOT NULL)
-           ORDER BY s.total DESC, j.posted_at DESC, j.first_seen DESC LIMIT ?""", (min_score, room)).fetchall()
-    return [r["uid"] for r in rows]
+           ORDER BY s.total DESC, j.posted_at DESC, j.first_seen DESC""", (min_score,)).fetchall()
+    counts: dict[str, int] = {}
+    if per_company:
+        for q in db.queue_rows():
+            j = db.get_job(q["uid"])
+            if j:
+                k = company_key(j.source, j.company, j.url)
+                counts[k] = counts.get(k, 0) + 1
+    out = []
+    for r in rows:
+        k = company_key(r["source"], r["company"], r["url"])
+        if per_company and counts.get(k, 0) >= per_company:
+            continue
+        counts[k] = counts.get(k, 0) + 1
+        out.append(r["uid"])
+        if len(out) >= room:
+            break
+    return out
 
 
 def prepare(db, cfg, uid: str, log=print) -> str:
@@ -91,7 +126,7 @@ def top_up(db, cfg, log=print, prepare_fn=prepare) -> tuple[list[str], list[str]
     s = settings(cfg)
     waiting = len(db.queue_rows())
     added, failed = [], []
-    for uid in pick(db, cfg, s["per_day"] - waiting, s["min_score"]):
+    for uid in pick(db, cfg, s["per_day"] - waiting, s["min_score"], s["per_company"]):
         job = db.get_job(uid)
         try:
             resume = prepare_fn(db, cfg, uid, log=lambda *a: None)

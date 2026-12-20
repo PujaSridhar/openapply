@@ -422,7 +422,7 @@ If anything crashes, OpenApply prints one line and keeps the details in `data/er
 ### The daily autopilot
 
 Each morning the autopilot finds new jobs, scores them, and adds your best new matches to a queue,
-up to `autopilot.per_day` (10) waiting at a time. For each one it writes the kit and the resume made
+up to `autopilot.per_day` (10) waiting at a time and `autopilot.per_company` (2) from any one company. For each one it writes the kit and the resume made
 for that job. That costs no model calls. You open the dashboard, press **Fill all**, and each job opens
 in its own tab of the agent's browser, filled and stopped before Submit. You read each one and press
 Submit yourself.
