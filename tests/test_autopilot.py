@@ -312,3 +312,15 @@ def test_one_company_cant_fill_the_queue(world):
     assert sum(1 for u in added if u.startswith("sites:")) == 2 and len(added) == 4
     assert ap.company_key("sites", "ADCI - Karnataka", "https://www.amazon.jobs/x") == "amazon.jobs"
     assert ap.company_key("greenhouse", "Stripe", "https://stripe.com/jobs/1") == "stripe"
+
+
+def test_dashboard_says_when_its_already_running(world, monkeypatch):
+    from openapply import cli, dashboard
+
+    def busy(*a, **k):
+        raise OSError(48, "Address already in use")
+    monkeypatch.setattr(dashboard, "serve", busy)
+    cfg, db, jobs, path = world
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--config", str(path), "dashboard", "--no-open"])
+    assert "already running" in str(e.value) and "lsof -ti tcp:8765" in str(e.value)

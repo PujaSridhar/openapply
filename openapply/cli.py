@@ -619,7 +619,15 @@ def cmd_dashboard(args):
     import yaml
     if needs_setup(yaml.safe_load(cfg.path.read_text(encoding="utf-8")) or {}) and not args.filters:
         page = "/setup"
-    httpd = serve(cfg.path, port=args.port, open_browser=not args.no_open, page=page)
+    try:
+        httpd = serve(cfg.path, port=args.port, open_browser=not args.no_open, page=page)
+    except OSError as e:
+        if e.errno not in (48, 98):  # address already in use (Mac, Linux)
+            raise
+        sys.exit(f"The dashboard is already running at http://127.0.0.1:{args.port} (maybe in another Terminal "
+                 "window, from before you updated). To start the new version, stop the old one first:\n"
+                 f"  lsof -ti tcp:{args.port} | xargs kill\nthen run `openapply dashboard` again. Or use another "
+                 f"port: openapply dashboard --port {args.port + 1}")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
