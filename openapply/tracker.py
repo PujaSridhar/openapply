@@ -209,7 +209,8 @@ def read_imap(cfg_tracker: dict, log=print) -> list[Mail]:
                            f"`openapply creds mail` (or the {cfg_tracker.get('password_env')} environment variable).")
     since = (datetime.now() - timedelta(days=int(cfg_tracker.get("lookback_days") or 30))).strftime("%d-%b-%Y")
     mails: list[Mail] = []
-    conn = imaplib.IMAP4_SSL(cfg_tracker.get("imap_host", "imap.gmail.com"), int(cfg_tracker.get("imap_port") or 993))
+    conn = imaplib.IMAP4_SSL(cfg_tracker.get("imap_host", "imap.gmail.com"), int(cfg_tracker.get("imap_port") or 993),
+                            timeout=60)  # a stalled connection gives up instead of hanging the morning run
     try:
         conn.login(user, password)
         for folder in cfg_tracker.get("folders") or ["INBOX"]:

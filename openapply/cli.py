@@ -643,6 +643,7 @@ def cmd_autopilot(args):
             cmd_find(argparse.Namespace(config=args.config, source=None))
             cmd_score(argparse.Namespace(config=args.config, no_llm=args.no_llm, rescore=False))
             if cfg.tracker.get("username"):
+                print("Checking your inbox for replies (read-only)…")
                 try:
                     cmd_track(argparse.Namespace(config=args.config, source_path=None, no_import=False))
                 except Exception as e:

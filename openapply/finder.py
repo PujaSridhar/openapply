@@ -68,6 +68,11 @@ def find_jobs(db, cfg, only_source: str | None = None, log=print, session=None) 
             totals["kept"] += len(relevant)
             totals["new"] += new
             totals["duplicates"] += dupes
-            log(f"  {source}/{label}: {len(jobs)} open, {len(relevant)} match your titles, {new} new")
+            if source == "sites" and jobs and len(relevant) == len(jobs):
+                # Amazon, Microsoft, Qualcomm...: the site's own search already used your titles,
+                # so it only returns matches and there's no count of all its open roles.
+                log(f"  {source}/{label}: {len(relevant)} match your titles (searched on the site), {new} new")
+            else:
+                log(f"  {source}/{label}: {len(jobs)} open, {len(relevant)} match your titles, {new} new")
             pause()
     return totals

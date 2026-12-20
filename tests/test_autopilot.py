@@ -280,3 +280,21 @@ def test_notify_only_on_a_mac(monkeypatch):
     assert calls[0][:2] == ["osascript", "-e"] and '"new"' not in calls[0][2]
     monkeypatch.setattr(ap.sys, "platform", "linux")
     assert not ap.notify("x", run=lambda *a, **k: calls.append(a))
+
+
+def test_site_search_counts_say_what_they_are(world, monkeypatch):
+    from openapply import finder
+
+    class Site:
+        @staticmethod
+        def fetch(entry, session, keep, search_terms=None, countries=None):
+            return [job(10 + i, source="sites", company="Amazon") for i in range(3)]  # already searched
+
+    monkeypatch.setitem(finder.REGISTRY, "sites", Site)
+    cfg, db, *_ = world
+    cfg.data["sources"] = {"sites": ["amazon"]}
+    lines = []
+    monkeypatch.setattr(finder, "pause", lambda *a: None)
+    finder.find_jobs(db, cfg, log=lines.append, session=object())
+    assert any("3 match your titles (searched on the site)" in x for x in lines)
+    assert not any("3 open" in x for x in lines)
