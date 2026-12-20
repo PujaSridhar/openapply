@@ -148,7 +148,43 @@ def match_option(value: str, options: list) -> str | None:
     if YES.match(value) and len(yes) == 1:
         return yes[0]
     contains = [t for t in texts if len(norm(t)) > 3 and norm(t) in v]
-    return contains[0] if len(contains) == 1 else None
+    if len(contains) == 1:
+        return contains[0]
+    # Every word of the option is in the answer: "Company careers page" -> "Career Page".
+    have = set(_stems(value))
+    within = [t for t in texts if len(_stems(t)) >= 2 and set(_stems(t)) <= have]
+    if len(within) == 1:
+        return within[0]
+    return _degree_option(value, texts)
+
+
+def _stems(text: str) -> list[str]:
+    return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in norm(text).split()]
+
+
+DEGREE_LEVELS = [  # (level, how an answer or an option names it); a business degree is its own level
+    ("mba", r"\bm\.?\s?b\.?\s?a\b|business administration"),
+    ("phd", r"\bph\.?\s?d\b|doctor of philosophy|doctorate"),
+    ("master", r"\bmaster|\bm\.?\s?s\.?c?\b|\bm\.?\s?tech\b|\bm\.?\s?eng\b|\bm\.e\b"),
+    ("bachelor", r"\bbachelor|\bb\.?\s?s\.?c?\b|\bb\.?\s?tech\b|\bb\.?\s?eng\b|\bb\.e\b|\bb\.?\s?a\b"),
+    ("associate", r"\bassociate"),
+]
+
+
+def _degree_level(text: str) -> str | None:
+    for level, pattern in DEGREE_LEVELS:
+        if re.search(pattern, text or "", re.I):
+            return level
+    return None
+
+
+def _degree_option(value: str, texts: list[str]) -> str | None:
+    """"Master of Science" -> "Master's Degree" (never the MBA); None unless exactly one option fits."""
+    want = _degree_level(value)
+    if not want:
+        return None
+    same = [t for t in texts if _degree_level(t) == want]
+    return same[0] if len(same) == 1 else None
 
 
 # ---- the plan for one page -------------------------------------------------------------------
@@ -180,14 +216,68 @@ def _filled_already(f: dict) -> bool:
     return not re.match(r"^(select|choose|please select|--|select one)", val, re.I)
 
 
-OPTIONAL_BLANK = re.compile(r"preferred (first |full )?name|nick ?name|name you go by|middle name|suffix|"
+OPTIONAL_BLANK = re.compile(r"preferred (first |full )?name|nick ?name|name you go by|middle name|suffix|extension|\bext\b|"
                             r"^search\b|search (for )?jobs|^keywords?$", re.I)  # last three: a site's job search box
+
+
+# Answers about your right to work: matched to a choice only when they say it plainly (yes or no).
+YOURS_IF_NOT_PLAIN = ("work_authorization",)
+# Things only you know: your history with the company, your family, public office, insiders, where and how
+# you'll work. Filled from your custom_answers or an answer you saved; never sent to the model to guess.
+ONLY_YOU_KNOW = re.compile(
+    r"\b(previously|ever|before|formerly)\b.{0,40}\b(employ|work|interview|appl|contract|intern)|"
+    r"\b(employ|work|interview|appl)\w*\b.{0,30}\b(here|with us|at \w+)\b.{0,20}\b(before|previously)\b|"
+    r"former employee|government official|public official|politically exposed|relative|family member|related to|"
+    r"\bspouse\b|referred (to|by|for)|conflict of interest|non-?compete|non-?solicit|security clearance|"
+    r"background check|drug (test|screen)|in-?person|on-?site|in (the|our|one of our) offices?|\bcommute\b|"
+    r"\d+\s*%\s*of the time|days? a week", re.I)
+JOB_DATES = ("start_date_month", "start_date_year", "end_date_month", "end_date_year")
+ROLE_DATES = re.compile(r"\|\s*([A-Z][a-z]+)\.?\s+(\d{4})\s*[–—-]+\s*(present|current|now|([A-Z][a-z]+)\.?\s+(\d{4}))",
+                        re.I)
+
+
+def resume_dates(text: str) -> dict[str, str]:
+    """Your most recent job's dates, from its heading ("### AI Engineer | December 2026 – Present").
+    No end date when it says Present: that's the "Current role" box, which is yours to tick."""
+    head = re.search(r"^#+\s*(work |professional )?(experience|employment)\b.*$", text or "", re.I | re.M)
+    m = ROLE_DATES.search(text, head.end()) if head else None  # education often comes first: jobs only
+    if not m:
+        return {}
+    out = {"start_date_month": m.group(1).title(), "start_date_year": m.group(2)}
+    if m.group(4):
+        out.update(end_date_month=m.group(4).title(), end_date_year=m.group(5))
+    return out
+PROFILE_KEYS = ("name", "email", "phone", "linkedin", "github", "website", "country")
+CITY_ONLY = re.compile(r"^\s*(current )?city\s*[*✱]?\s*$", re.I)
+
+
+def read_choices(page, fields: list[dict]) -> None:
+    """Dropdowns that only show their choices once opened (newer Greenhouse, Workday): open each and
+    note its choices, so answers are matched to the real options instead of guessed at. Skips the ones
+    that are yours, ones already answered, and place boxes that only list choices as you type."""
+    read = getattr(page, "read_options", None)
+    if read is None:
+        return
+    for f in fields:
+        if ((f.get("type") or "") != "combobox" or f.get("options") or _filled_already(f) or leave_reason(f)
+                or PLACE_LABEL.search(f.get("label") or "")):
+            continue
+        texts = read(f["ref"])
+        if texts:
+            f["options"] = texts
+
+
+# A box that asks where you are (it lists places only once you type), not a question that mentions a place.
+PLACE_LABEL = re.compile(r"^\s*(current |your )?(location|city)\b|where (are|do) you (currently )?(live|based|located)",
+                         re.I)
 
 
 def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, str], resume_upload: Path | None
                ) -> tuple[list[Step], list[dict]]:
     """Fill what's known without a model. Returns (steps, fields still needing the model)."""
     steps, ask = [], []
+    by_label = {label_key(k): str(v) for k, v in values.items()  # custom_answers keys are your own words
+                if v and "_" not in str(k) and str(k) not in PROFILE_KEYS}
     for f in fields:
         ftype = (f.get("type") or "text").lower()
         label = f.get("label") or ""
@@ -199,7 +289,8 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
                 steps.append(st)
             continue
         if ftype == "file":
-            if re.search(r"resume|\bcv\b|curriculum", label, re.I) and not re.search(r"cover", label, re.I):
+            named = f"{label} {f.get('key') or ''}"  # Greenhouse labels both boxes "Attach"; ids say resume / cover_letter
+            if re.search(r"resume|\bcv\b|curriculum", named, re.I) and not re.search(r"cover", named, re.I):
                 if resume_upload and resume_upload.exists():
                     st.action, st.value, st.source = "upload", str(resume_upload), "resume"
                 else:
@@ -212,6 +303,15 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
             continue
         key = map_label(label, "text" if ftype in CHOICE_TYPES else ftype)
         value = values.get(key) if key else None
+        if value is None:  # your custom_answers, by the question's own words (or how it starts)
+            lk = label_key(label)
+            value = by_label.get(lk) or next((v for k, v in by_label.items() if len(k) >= 20 and lk.startswith(k)), None)
+        if value and key == "phone_country_code" and ftype not in CHOICE_TYPES:
+            st.reason = "a country code box: yours to pick"  # typing "India" into a plain box isn't safe
+            steps.append(st)
+            continue
+        if value and key == "current_location" and CITY_ONLY.match(label):
+            value = value.split(",")[0].strip()  # a box for the city alone: "Bengaluru", not "Bengaluru, India"
         source = "facts" if key and key not in ("first_name", "last_name", "name", "email", "phone",
                                                 "linkedin", "github", "website", "country", "current_company",
                                                 "current_title") else "profile"
@@ -222,6 +322,10 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
                 pick = match_option(value, f["options"])
                 if pick:
                     st.action, st.value, st.source = "choose", pick, source
+                    steps.append(st)
+                    continue
+                if key in YOURS_IF_NOT_PLAIN:  # a legal answer that isn't a plain yes or no: never a guess
+                    st.reason = f"your {key.replace('_', ' ')} answer ({value[:40]}) isn't one of its choices; yours to pick"
                     steps.append(st)
                     continue
                 f = {**f, "hint": value}  # the model maps it to an option
@@ -235,6 +339,15 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
                 continue
         if not st.required and OPTIONAL_BLANK.search(label):
             continue  # an optional nickname-style field: blank is the right answer, not a gap
+        if key in JOB_DATES:
+            st.reason = ("your current job has no end date: tick its Current role box yourself"
+                         if key.startswith("end") else "your resume's first job heading has no dates")
+            steps.append(st)
+            continue
+        if ONLY_YOU_KNOW.search(label):
+            st.reason = "only you know this (add it to custom_answers in config.yaml to have it filled)"
+            steps.append(st)
+            continue
         ask.append(f)
     return steps, ask
 
@@ -277,7 +390,7 @@ def build_prompt(ask: list[dict], facts: dict, resume_text: str, job, years: flo
 def check_answers(answers: dict, ask: list[dict], resume, allowed_text: str = "",
                   extra_skills: dict | None = None) -> list[Step]:
     """Turn the model's answers into steps, refusing anything that breaks the rules."""
-    allowed_nums = set(re.findall(r"\d[\d,]*(?:\.\d+)?", allowed_text or ""))
+    allowed_nums = {n.replace(",", "") for n in re.findall(r"\d[\d,]*(?:\.\d+)?", allowed_text or "")}
     steps = []
     for f in ask:
         ftype = (f.get("type") or "text").lower()
@@ -285,6 +398,10 @@ def check_answers(answers: dict, ask: list[dict], resume, allowed_text: str = ""
                   ftype=ftype)
         if leave_reason(f):  # belt and braces: never fill these, whatever the model says
             st.reason = leave_reason(f)
+            steps.append(st)
+            continue
+        if ONLY_YOU_KNOW.search(st.label) or map_label(st.label) in JOB_DATES:
+            st.reason = "only you know this"
             steps.append(st)
             continue
         raw = answers.get(f["ref"]) if isinstance(answers, dict) else None
@@ -467,6 +584,7 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
         res.outcome = "needs_you"
         res.notes.append(why)
         return res
+    values = {**resume_dates(getattr(resume, "text", "") or ""), **values}
     allowed_text = json.dumps(facts, ensure_ascii=False) + f" {years:g}"
     for _ in range(max_pages):
         snap = page.scan()
@@ -519,6 +637,7 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
             continue
 
         saved = db.saved_answers(track)
+        read_choices(page, snap["fields"])
         steps, ask = plan_known(snap["fields"], values, saved, resume_upload)
         if ask and model and model.available:
             try:
@@ -540,6 +659,8 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
         for st in steps:
             if st.action == "leave":
                 continue
+            if hasattr(page, "last_error"):
+                page.last_error = ""
             if st.action == "upload":
                 ok = page.upload(st.ref, Path(st.value))
             elif st.action == "choose":
@@ -549,7 +670,8 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
             else:
                 ok = page.fill(st.ref, st.value, label=st.label)
             if not ok:
-                st.action, st.reason = "leave", "the page didn't accept the answer"
+                why = getattr(page, "last_error", "") or ("no choice matched" if st.action == "choose" else "")
+                st.action, st.reason = "leave", "the page didn't accept the answer" + (f" ({why})" if why else "")
             elif worth_saving(st, job):
                 field_ = next((f for f in snap["fields"] if f["ref"] == st.ref), {})
                 db.save_answer(track, label_key(st.label), options_key(field_), st.value)
@@ -677,6 +799,7 @@ SCAN_JS = r"""
       continue;
     }
     const f = {ref: tag(el), css: css(el), tag: el.tagName.toLowerCase(), type, label: labelOf(el), required,
+               key: clean(el.id || el.name || el.getAttribute('data-automation-id') || '').slice(0, 60),
                value: (type === 'file' || type === 'password') ? '' : (el.value || '')};
     if (type === 'select') { f.options = Array.from(el.options).map(o => clean(o.text));
                              f.value = el.selectedIndex > 0 ? clean(el.options[el.selectedIndex].text) : ''; }
@@ -794,10 +917,14 @@ def suggestion_query(value: str) -> str:
     return (value or "").split(",")[0].strip()[:40]
 
 
-def pick_suggestion(options: list[str], value: str) -> int | None:
-    """Index of the suggestion that best matches the answer, or None. The first part (a city) must match."""
+def pick_suggestion(options: list[str], value: str, unique: bool = False) -> int | None:
+    """Index of the suggestion that best matches the answer, or None. The first part (a city) must match.
+    With `unique`, None when more than one suggestion holds every word of the answer ("Rutgers University"
+    lists three campuses): that choice is yours, not the shortest name's."""
     want = _words(value)
     if not want or not options:
+        return None
+    if unique and sum(1 for t in options if set(want) <= set(_words(t))) > 1:
         return None
     head = _words(suggestion_query(value))
     best, best_score = None, 0
@@ -827,6 +954,7 @@ class BrowserPage:
         self.css: dict = {}
         self.labels: dict = {}
         self.errors: list[str] = []
+        self.last_error = ""
         self._timeouts(page)
         try:
             page.on("popup", self.popups.append)  # a site may open its next step in a new tab
@@ -835,6 +963,7 @@ class BrowserPage:
 
     def _failed(self, what: str, e: Exception) -> None:
         """Keep the first few reasons a box refused an answer, for the self-test report."""
+        self.last_error = f"{type(e).__name__}: {(str(e).splitlines() or [''])[0][:120]}"
         if len(self.errors) < 3:
             first = (str(e).splitlines() or [""])[0][:160]
             self.errors.append(f"{what}: {type(e).__name__}: {first}")
@@ -917,14 +1046,20 @@ class BrowserPage:
                         raise e
                 return True
             # Search-as-you-type (a location box, for example): type a little, then pick a suggestion.
+            # A list already showing before typing (another dropdown's) isn't this box's suggestions.
+            try:
+                shown = self._visible_options(ref)
+                before = [t.strip() for t in shown.all_inner_texts()[:30]] if shown is not None else []
+            except Exception:
+                before = []
             loc.fill("")
             loc.press_sequentially(suggestion_query(value), delay=40)
-            picked = self._pick_from_list(ref, value)
+            picked = self._pick_from_list(ref, value, before=before)
             other = OTHER_NAME.get(suggestion_query(value).lower())
             if picked is False and other:  # "Bengaluru" found nothing: some lists only know "Bangalore"
                 loc.fill("")
                 loc.press_sequentially(other.title(), delay=40)
-                picked = self._pick_from_list(ref, value)
+                picked = self._pick_from_list(ref, value, before=before)
             if picked is None:  # no suggestions showed: plain text it is
                 loc.fill(value)
                 return True
@@ -942,7 +1077,30 @@ class BrowserPage:
                 return opts
         return None
 
-    def _pick_from_list(self, ref, value, wait_ms: int = 5000):
+    def read_options(self, ref, limit: int = 60) -> list[str]:
+        """Open a closed dropdown, read its choices, close it again. Picks nothing. [] if none showed
+        (a search-as-you-type box only lists choices once you type)."""
+        try:
+            texts = []
+            for attempt in range(2):  # a list that was slow to open gets a second click
+                self._loc(ref).first.click()
+                for _ in range(6):
+                    self.page.wait_for_timeout(250)
+                    opts = self._visible_options(ref)
+                    if opts is not None:
+                        texts = [t.strip() for t in opts.all_inner_texts()[:limit + 1]]
+                        if texts and not all(LOADING.search(t) for t in texts):
+                            break
+                self.page.keyboard.press("Escape")
+                if texts:
+                    break
+            texts = [t for t in texts if t and not LOADING.search(t)]
+            return [] if len(texts) > limit else texts  # a long list: typing finds the answer better
+        except Exception as e:
+            self._failed("options", e)
+            return []
+
+    def _pick_from_list(self, ref, value, wait_ms: int = 5000, unique: bool = False, before=None):
         """Click the suggestion that matches. None: no list showed. False: a list showed, nothing matched."""
         opts = None
         for _ in range(max(1, wait_ms // 250)):
@@ -958,7 +1116,9 @@ class BrowserPage:
             texts = [t.strip() for t in opts.all_inner_texts()[:30]]
             if texts and not all(LOADING.search(t) for t in texts):
                 break
-        i = pick_suggestion(texts, value)
+        if before and texts == before:  # the same list as before typing: not suggestions for this box
+            return None
+        i = pick_suggestion(texts, value, unique=unique)
         if i is None:
             self.page.keyboard.press("Escape")
             return False
@@ -982,16 +1142,25 @@ class BrowserPage:
             if loc.evaluate("e => e.tagName") == "SELECT":
                 loc.select_option(label=value)
                 return True
-            # a custom dropdown (Workday, newer Greenhouse forms...): open it, then pick the option by its text
+            # a custom dropdown (Workday, newer Greenhouse forms...): open it, then pick the option by its text.
+            # Lists can be slow to draw, so it waits for the option, and tries the dropdown a second time.
             frame = self._frame(ref)
-            loc.click()
-            self.page.wait_for_timeout(500)
-            option = frame.get_by_role("option", name=value, exact=True)
-            if option.count() >= 1:
-                option.first.click()
-                return True
-            self.page.keyboard.type(suggestion_query(value), delay=40)
-            return bool(self._pick_from_list(ref, value))
+            for attempt in range(2):
+                loc.click()
+                option = frame.get_by_role("option", name=value, exact=True)
+                try:
+                    option.first.wait_for(state="visible", timeout=2000)
+                except Exception:
+                    pass
+                if option.count() >= 1:
+                    option.first.click()
+                    return True
+                self.page.keyboard.type(suggestion_query(value), delay=40)
+                if self._pick_from_list(ref, value, unique=True):
+                    return True
+                self.page.keyboard.press("Escape")
+                self.page.wait_for_timeout(400)
+            return False
         except Exception as e:
             self._failed("choose", e)
             return False
@@ -1199,7 +1368,8 @@ def browser_lock(browser_dir: Path) -> str:
 
 
 # A job's id, like greenhouse:stripe:12345. It's only ever looked up in your database, never run or opened.
-UID = re.compile(r"[\w:.@/-]{1,200}")
+# Company names put spaces, commas and & in it (sites:amazon.com services llc:10627520).
+UID = re.compile(r"[\w :.@/&,'()+-]{1,300}")
 
 
 def _read_next(path: Path) -> dict:
@@ -1596,6 +1766,8 @@ class SignIn:
 def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answers: dict, log=print) -> Result:
     """Open one job's form in a new tab of the agent's browser and fill it."""
     model = AgentModel(cfg, db)
+    custom = (cfg.profile.get("facts") or {}).get("custom_answers") or {}
+    answers = {**answers, **{str(k): str(v) for k, v in custom.items() if v not in (None, "")}}  # today's, not the kit's
     if not model.available:
         log("! No model is set up, so only fields your settings answer will be filled: " + "; ".join(model.problems))
     values = values_for(cfg.profile, answers)

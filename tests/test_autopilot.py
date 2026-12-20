@@ -324,3 +324,11 @@ def test_dashboard_says_when_its_already_running(world, monkeypatch):
     with pytest.raises(SystemExit) as e:
         cli.main(["--config", str(path), "dashboard", "--no-open"])
     assert "already running" in str(e.value) and "lsof -ti tcp:8765" in str(e.value)
+
+
+def test_handoff_keeps_ids_with_spaces(tmp_path):
+    """Amazon's own site makes ids with spaces; Fill all used to drop them, so those jobs never opened."""
+    nxt = tmp_path / "agent-next.json"
+    ids = ["sites:adci - karnataka:10632946", "sites:amazon.com services llc:10627520", "greenhouse:discord:1"]
+    push_next(nxt, ids, queue=True)
+    assert [take_next(nxt) for _ in ids] == ids

@@ -244,7 +244,8 @@ def test_model_cannot_fill_forbidden_fields_even_if_it_tries():
 
 def test_workday_pauses_for_sign_in_and_walks_to_review(setup):
     session = FakeSession([(200, {"oa-0": "Yes", "oa-2": "No"})])
-    page = FakePage(workday(), pause_answers=["Continue", "Continue", "I submitted it"])
+    # sign-in; "Have you previously worked for Acme?" (only she knows); the consent box; Submit is hers
+    page = FakePage(workday(), pause_answers=["Continue", "Continue", "Continue", "I submitted it"])
     res = run(page, setup, session, job=job(source="workday", company="Acme"))
     assert "Sign in" in page.pauses[0]
     assert not any(a[0] == "fill" and "Password" in a[1] for a in page.actions)
@@ -257,11 +258,12 @@ def test_workday_pauses_for_sign_in_and_walks_to_review(setup):
     assert acts["Upload a resume or CV"].endswith("resume.pdf")
     assert acts["Will you now or in the future require sponsorship for employment visa status? *"] == "No"
     assert acts["Are you legally authorized to work in the country where this job is located? *"] == "Yes"
-    assert acts["Have you previously worked for Acme? *"] == "No"
+    assert "Have you previously worked for Acme? *" not in acts  # only she knows: never the model's guess
+    assert any("required questions" in p for p in page.pauses)
     assert acts["Why do you want to work at Acme?"].startswith("I want to work on Acme")
     assert "Gender" not in acts and "Ethnicity" not in acts
     assert any("required questions on this page are yours" in p for p in page.pauses)  # the consent box
-    assert res.outcome == "submitted" and res.model_calls == 1  # her "I submitted it" is the confirmation
+    assert res.outcome == "submitted" and res.model_calls == 0  # every question was known or hers; her "I submitted it" is the confirmation
 
 
 def test_stops_when_the_form_does_not_move(setup):
@@ -647,7 +649,7 @@ def test_city_list_that_only_knows_the_old_name():
     bp._loc = lambda ref: Loc(pg)
     tried = []
 
-    def pick(ref, value):
+    def pick(ref, value, **kw):
         tried.append(pg.typed)
         return pg.typed == "Bangalore"  # the list matches only the old name
     bp._pick_from_list = pick
@@ -658,7 +660,7 @@ def test_city_list_that_only_knows_the_old_name():
 def test_lever_style_labels_and_marks():
     from openapply.apply import map_label
     assert map_label("Full name ✱") == "name"
-    assert map_label("Start date month*") is None  # a work-history date, not when you can start
+    assert map_label("Start date month*") == "start_date_month"  # a work-history date, not when you can start
     assert map_label("Earliest start date") == "notice_period"
 
 
@@ -686,3 +688,237 @@ def test_workday_picks_sign_in_with_email_only():
     assert EMAIL_SIGN_IN.match("Sign in with email")
     for other in ("Sign in with Google", "Sign in with LinkedIn", "Sign in with Apple", "Sign In"):
         assert not EMAIL_SIGN_IN.match(other)
+
+
+# ---- filling more of each form (Dec 2026 Fill all run) -------------------------------------------
+
+def _plan(fields, values=VALUES, saved=None, upload=None):
+    from openapply.agent import plan_known
+    return plan_known(fields, values, saved or {}, upload)
+
+
+def test_greenhouse_attach_boxes_are_told_apart_by_their_ids(tmp_path):
+    pdf = tmp_path / "resume.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    steps, _ = _plan([{"ref": "f0-6", "type": "file", "label": "Attach", "key": "resume"},
+                      {"ref": "f0-7", "type": "file", "label": "Attach", "key": "cover_letter"}], upload=pdf)
+    by = {s.ref: s for s in steps}
+    assert by["f0-6"].action == "upload" and by["f0-6"].value == str(pdf)
+    assert by["f0-7"].action == "leave"
+
+
+def test_options_match_by_their_words_and_by_degree_level():
+    heard = ["Career Page", "LinkedIn", "Indeed", "Job Board", "Coinbase Event", "Referral"]
+    assert match_option("Company careers page", heard) == "Career Page"
+    assert match_option("Something else", heard) is None
+    degrees = ["Associate's Degree", "Bachelor's Degree", "Doctor of Philosophy (Ph.D.)",
+               "Master of Business Administration (M.B.A.)", "Master's Degree", "Other"]
+    assert match_option("Master of Science", degrees) == "Master's Degree"
+    assert match_option("M.Tech in Computer Science", degrees) == "Master's Degree"
+    assert match_option("MBA", degrees) == "Master of Business Administration (M.B.A.)"
+    assert match_option("B.E. in CSE", degrees) == "Bachelor's Degree"
+    assert match_option("Master of Science", ["Master of Arts", "Master of Science (M.S.)", "MBA"]) == \
+        "Master of Science (M.S.)"
+
+
+def test_work_authorization_that_isnt_plain_yes_or_no_is_never_guessed():
+    q = {"ref": "q", "type": "combobox", "label": "Are you legally authorized to work in the United States?*",
+         "required": True, "options": ["Yes", "No"]}
+    h1b = {**VALUES, "work_authorization": "I hold an H-1B visa and would need my new employer to file a petition."}
+    steps, ask = _plan([q], values=h1b)
+    assert not ask and steps[0].action == "leave" and "yours to pick" in steps[0].reason
+    steps, ask = _plan([q], values={**VALUES, "work_authorization": "I'm an Indian citizen, so I'm authorized."})
+    assert steps[0].action == "choose" and steps[0].value == "Yes"
+
+
+def test_labels_that_used_to_get_the_wrong_answer():
+    from openapply.apply import map_label
+    addr = 'What is the address from which you plan on working? If you would need to relocate, please type "relocating".'
+    assert map_label(addr) != "willing_to_relocate"
+    assert map_label("Are you open to relocation for this role? *") == "willing_to_relocate"
+    assert map_label("Country/Region*") == "country"
+    assert leave_reason({"type": "combobox", "label": "I consider myself a member of the LGBTQ+ community. (optional)"})
+
+
+def test_a_city_box_gets_the_city_alone():
+    steps, _ = _plan([{"ref": "c", "type": "text", "label": "City"},
+                      {"ref": "l", "type": "text", "label": "Current location"}])
+    by = {s.ref: s.value for s in steps}
+    assert by == {"c": "Bengaluru", "l": "Bengaluru, India"}
+
+
+def test_custom_answers_match_questions_by_their_words():
+    school = "Rutgers, the State University of New Jersey - New Brunswick"
+    vals = {**VALUES, "School": school, "Have you ever interviewed at Anthropic before?": "No"}
+    steps, ask = _plan([{"ref": "s", "type": "combobox", "label": "School*", "required": True},
+                        {"ref": "i", "type": "combobox", "label": "Have you ever interviewed at Anthropic before?*",
+                         "options": ["Yes", "No"]},
+                        {"ref": "g", "type": "combobox", "label": "Gender", "options": ["Male", "Female"]}],
+                       values={**vals, "gender": "x"})
+    by = {s.ref: s for s in steps}
+    assert by["s"].action == "choose" and by["s"].value == school
+    assert by["i"].action == "choose" and by["i"].value == "No"
+    assert by["g"].action == "leave" and not ask  # never yours-only questions, whatever custom_answers say
+
+
+def test_dropdown_suggestions_are_picked_only_when_one_fits():
+    from openapply.agent import pick_suggestion
+    campuses = ["Rutgers, the State University of New Jersey - Camden",
+                "Rutgers, the State University of New Jersey - Newark",
+                "Rutgers, the State University of New Jersey - New Brunswick"]
+    assert pick_suggestion(campuses, "Rutgers University", unique=True) is None
+    assert pick_suggestion(campuses, "Rutgers University New Brunswick", unique=True) == 2
+    assert pick_suggestion(["Bengaluru, Karnataka, India", "Bengaluru Rural, India"], "Bengaluru, India") == 0
+
+
+def test_closed_dropdowns_are_opened_to_read_their_choices_except_yours():
+    from openapply.agent import read_choices
+
+    class Pg:
+        def __init__(self):
+            self.opened = []
+
+        def read_options(self, ref):
+            self.opened.append(ref)
+            return ["Yes", "No"]
+
+    fields = [{"ref": "a", "type": "combobox",
+               "label": "Are you legally authorized to work in the country where this position is located?*"},
+              {"ref": "b", "type": "combobox", "label": "Gender"},
+              {"ref": "c", "type": "combobox", "label": "Location (City)*"},
+              {"ref": "d", "type": "combobox", "label": "Degree*", "options": ["Master's Degree"]},
+              {"ref": "e", "type": "combobox", "label": "Discipline", "value": "Computer Science"},
+              {"ref": "f", "type": "text", "label": "Why us?"}]
+    pg = Pg()
+    read_choices(pg, fields)
+    assert pg.opened == ["a"] and fields[0]["options"] == ["Yes", "No"]
+    read_choices(object(), fields)  # a page that can't open dropdowns is left as it is
+
+
+def test_read_options_opens_a_real_dropdown_and_picks_nothing():
+    sync_api = pytest.importorskip("playwright.sync_api")
+    from openapply.agent import BrowserPage
+    html = """<label for=q>How did you hear about this job?</label>
+      <input id=q role=combobox aria-expanded=false onclick="document.getElementById('lb').hidden=false">
+      <div id=lb role=listbox hidden><div role=option>Career Page</div><div role=option>LinkedIn</div></div>
+      <script>document.addEventListener('keydown', e => { if (e.key === 'Escape') lb.hidden = true; });</script>"""
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            pg = browser.new_page()
+            pg.set_content(html)
+            bp = BrowserPage(pg)
+            f = bp.scan()["fields"][0]
+            assert bp.read_options(f["ref"]) == ["Career Page", "LinkedIn"]
+            assert pg.locator("#lb").is_hidden() and pg.locator("#q").input_value() == ""
+        finally:
+            browser.close()
+
+
+def test_only_you_know_questions_never_reach_the_model():
+    qs = ["Have you previously been employed by Coinbase in any capacity?*",
+          "Have you ever interviewed at Anthropic before?*",
+          "Are you a close relative of a government official (i.e., child/step-child, spouse...)*",
+          "To your knowledge, were you referred to this position by a senior leader or decision maker?*",
+          "Are you open to working in-person in one of our offices 25% of the time?*"]
+    fields = [{"ref": f"q{i}", "type": "combobox", "label": q, "required": True, "options": ["Yes", "No"]}
+              for i, q in enumerate(qs)]
+    steps, ask = _plan(fields)
+    assert not ask and all(s.action == "leave" and "only you know" in s.reason for s in steps)
+    # the model is overruled too, should one slip through
+    got = check_answers({f["ref"]: "No" for f in fields}, fields, load_resume(FX / "resume.md"))
+    assert all(s.action == "leave" for s in got)
+    # your own answer fills it
+    steps, _ = _plan(fields[:1], values={**VALUES, qs[0]: "No"})
+    assert steps[0].action == "choose" and steps[0].value == "No"
+    # ordinary questions still go to the model
+    _, ask = _plan([{"ref": "w", "type": "textarea", "label": "Describe a project you worked on"},
+                    {"ref": "a", "type": "combobox", "label": "Are you currently located in the US?*",
+                     "options": ["Yes", "No"]}])
+    assert [f["ref"] for f in ask] == ["w", "a"]
+
+
+def test_acknowledgments_are_yours():
+    assert leave_reason({"type": "combobox", "label": "I understand that Coinbase may use AI tools to assist "
+                                                       "in the application and interview process.*"})
+
+
+def test_job_dates_come_from_the_resume_and_never_the_model():
+    from openapply.agent import resume_dates
+    text = ("## Education\n### Master of Science | January 2024 – January 2026\n\n## Work Experience\n"
+            "### AI Engineer | December 2026 – Present\nMeetstream.ai\n### Data Scientist | March 2026 – November 2026\n")
+    dates = resume_dates(text)
+    assert dates == {"start_date_month": "December", "start_date_year": "2026"}  # not the degree's dates
+    months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+              "November", "December"]
+    fields = [{"ref": "sm", "type": "combobox", "label": "Start date month*", "options": months},
+              {"ref": "sy", "type": "text", "label": "Start date year*"},
+              {"ref": "em", "type": "combobox", "label": "End date month*", "required": True, "options": months},
+              {"ref": "ey", "type": "text", "label": "End date year*", "required": True}]
+    steps, ask = _plan(fields, values={**VALUES, **dates})
+    by = {s.ref: s for s in steps}
+    assert not ask
+    assert (by["sm"].value, by["sy"].value) == ("December", "2026")
+    assert by["em"].action == by["ey"].action == "leave" and "Current role" in by["em"].reason
+    assert resume_dates("## Experience\n### Analyst | March 2025 – May 2026") == {
+        "start_date_month": "March", "start_date_year": "2025", "end_date_month": "May", "end_date_year": "2026"}
+    assert resume_dates("### Master of Science | January 2024 – January 2026") == {}  # no jobs section: nothing
+    got = check_answers({"em": "January"}, fields[2:3], load_resume(FX / "resume.md"))
+    assert got[0].action == "leave"
+
+
+def test_numbers_from_your_facts_pass_with_or_without_commas():
+    f = [{"ref": "x", "type": "textarea", "label": "Additional Information"}]
+    got = check_answers({"x": "My expected base is $135,000 base a year."}, f, load_resume(FX / "resume.md"),
+                        allowed_text='{"salary": "$135,000 base a year"}')
+    assert got[0].action == "type"
+
+
+def test_a_list_already_open_before_typing_isnt_taken_for_suggestions():
+    """Workday's City is a plain box; another dropdown's list on the page made it look refused."""
+    from openapply.agent import BrowserPage
+
+    class Opts:
+        def __init__(self, texts): self.texts = texts
+        def all_inner_texts(self): return self.texts
+
+    class Pg:
+        def on(self, *a): pass
+        def set_default_timeout(self, ms): pass
+        def set_default_navigation_timeout(self, ms): pass
+        def wait_for_timeout(self, ms): pass
+
+    bp = BrowserPage(Pg())
+    bp._visible_options = lambda ref: Opts(["+1 United States", "+91 India"])
+    assert bp._pick_from_list("c", "Bengaluru", before=["+1 United States", "+91 India"]) is None
+
+
+def test_phone_code_extension_and_device_type_never_get_the_phone_number():
+    from openapply.apply import map_label, values_for
+    assert map_label("Phone Number*") == map_label("Mobile phone") == "phone"
+    assert map_label("Country/Region Phone Code*") == "phone_country_code"
+    assert map_label("Phone Extension") is None and map_label("Phone Device Type*") is None
+    vals = values_for({"phone": "+91 70224 66911", "location": "Bengaluru, India"}, {})
+    steps, ask = _plan([{"ref": "n", "type": "tel", "label": "Phone Number*"},
+                        {"ref": "x", "type": "text", "label": "Phone Extension"},
+                        {"ref": "c", "type": "combobox", "label": "Country/Region Phone Code*",
+                         "options": ["India (+91)", "Indonesia (+62)"]},
+                        {"ref": "t", "type": "text", "label": "Country/Region Phone Code*"}], values=vals)
+    by = {s.ref: s for s in steps}
+    assert by["n"].value == "+91 70224 66911"
+    assert "x" not in by and "x" not in [f["ref"] for f in ask]  # an optional extension stays empty
+    assert by["c"].action == "choose" and by["c"].value == "India (+91)"
+    assert by["t"].action == "leave"
+
+
+def test_custom_answer_can_name_a_long_question_by_how_it_starts():
+    q = {"ref": "g", "type": "combobox", "label": "Are you a close relative of a government official (i.e., child, "
+                                                  "step-child, spouse, partner, parent...)*",
+         "options": ["Yes, I am a relative of a government official.", "No, I am not a relative of a government official."]}
+    steps, _ = _plan([q], values={**VALUES, "Are you a close relative of a government official": "No"})
+    assert steps[0].action == "choose" and steps[0].value.startswith("No, I am not")
+    steps, _ = _plan([q], values={**VALUES, "Are you": "No"})  # too short to stand for a question
+    assert steps[0].action == "leave"

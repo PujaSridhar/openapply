@@ -24,7 +24,10 @@ profile:
     salary_expectation: "[fill in]"
     willing_to_relocate: "[fill in]"
     how_did_you_hear: "Company careers page"
-    custom_answers: {}                 # any other question -> answer, e.g. {pronouns: "they/them"}
+    custom_answers: {}                 # a question's words (or how it starts) -> your answer, e.g.
+                                       # {"School": "Rutgers, the State University of New Jersey - New Brunswick",
+                                       #  "Have you ever interviewed at": "No"}. Identity, consent and
+                                       # legal questions stay yours whatever this says.
 
 # What you're looking for. Easiest to set with clicks: run `openapply dashboard`
 # and open the Filters page. Everything starts empty so nothing is assumed about you.

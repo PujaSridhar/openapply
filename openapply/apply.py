@@ -26,8 +26,8 @@ FILL = "[fill in]"
 
 # Labels we refuse to touch, whatever they look like.
 NEVER = re.compile(
-    r"gender|\bsex\b|pronoun|\brace\b|ethnic|hispanic|latin|veteran|disabilit|sexual orientation|transgender|"
-    r"agree|consent|terms|privacy|acknowledg|certif|attest|declar|signature|sign here|e-?sign|"
+    r"gender|\bsex\b|pronoun|\brace\b|ethnic|hispanic|latin|veteran|disabilit|sexual orientation|transgender|lgbt|queer|"
+    r"agree|consent|terms|privacy|acknowledg|\bi understand\b|certif|attest|declar|signature|sign here|e-?sign|"
     r"date of birth|birth ?date|\bdob\b|\bage\b|at least 1[89]|over (the age of )?1[89]|of legal age|"
     r"arbitration|ai policy|social security|\bssn\b|aadhaar|\bpan\b|passport|national id|"
     r"password|captcha|criminal|convict",
@@ -40,7 +40,8 @@ LABEL_RULES: list[tuple[str, str]] = [
     (r"\blast\s*name|surname|family name", "last_name"),
     (r"^\s*(full\s*)?name\s*\*?\s*$|^your name|legal name", "name"),
     (r"e-?mail", "email"),
-    (r"phone|mobile|contact number", "phone"),
+    (r"(phone|dial(l?ing)?|country) (country )?code|country/region phone code", "phone_country_code"),
+    (r"^(?!.*(extension|\bext\b|device|\btype\b)).*(phone|mobile|contact number)", "phone"),
     (r"linkedin", "linkedin"),
     (r"github", "github"),
     (r"portfolio|personal (web)?site|^website|other website|blog", "website"),
@@ -49,15 +50,19 @@ LABEL_RULES: list[tuple[str, str]] = [
     (r"why .*(role|position|job|team)|interest(ed)? in (this|the) (role|position)", "why_role"),
     (r"sponsor", "needs_sponsorship"),
     (r"authori[sz]ed to work|work authori[sz]ation|legally (allowed|eligible|permitted)|right to work", "work_authorization"),
+    (r"^\s*start date month|^\s*start month", "start_date_month"),  # a job on your resume, not when you can start
+    (r"^\s*start date year|^\s*start year", "start_date_year"),
+    (r"^\s*end date month|^\s*end month", "end_date_month"),
+    (r"^\s*end date year|^\s*end year", "end_date_year"),
     (r"notice period|start date(?!\s*(month|year))|available to start|earliest .*start|when can you start", "notice_period"),
     (r"salary|compensation|\bctc\b|pay expectation|expected pay", "salary_expectation"),
-    (r"relocat", "willing_to_relocate"),
+    (r"^(?!.*\baddress\b).*relocat", "willing_to_relocate"),  # not "the address... if you'd relocate"
     (r"hear about|how did you find|referr?al source|source of application", "how_did_you_hear"),
     (r"years of (relevant |professional )?experience|how many years", "years_experience"),
     (r"tell us about yourself|about you|introduce yourself|summary", "about_you"),
     (r"project", "project"),
     (r"current location|where are you (based|located)|^location|^city", "current_location"),
-    (r"^\s*country( of residence)?\s*\*?\s*$|which country do you (live|reside)|country you (live|reside)", "country"),
+    (r"^\s*country( of residence|\s*/\s*region| or region)?\s*\*?\s*$|which country do you (live|reside)|country you (live|reside)", "country"),
     (r"current (company|employer)|^\s*(company|employer)( name)?\s*\*?\s*$|most recent (company|employer)", "current_company"),
     (r"current (job )?(title|role|position)|^\s*(job )?title\s*\*?\s*$|most recent (job )?title", "current_title"),
 ]
@@ -86,6 +91,8 @@ def values_for(profile: dict, answers: dict) -> dict[str, str]:
         vals["current_location"] = profile["location"]
     if profile.get("location") and "country" not in vals and "," in str(profile["location"]):
         vals["country"] = str(profile["location"]).rsplit(",", 1)[1].strip()  # "Bengaluru, India" -> "India"
+    if vals.get("country"):
+        vals.setdefault("phone_country_code", vals["country"])  # a picker's "India (+91)"
     return vals
 
 
