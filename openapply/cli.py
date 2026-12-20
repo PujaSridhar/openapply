@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from . import __version__
 from .config import ConfigError, load_config
+from .autopilot import OUTCOME_STATE
 from .db import DB, STATUSES
 
 
@@ -272,50 +273,74 @@ def read_agent_status(cfg) -> dict:
         return {}
 
 
-def cmd_apply_agent(cfg, db, uid):
-    import json
-    from .agent import NEXT_JOB, AgentBrowser, pid_alive
+def cmd_apply_agent(cfg, db, uid, rest: list[str] | None = None):
+    """Fill one job (and, from the queue, the `rest` after it), each in its own tab; stops before Submit."""
+    from .agent import NEXT_JOB, AgentBrowser, pid_alive, push_next
     job = db.get_job(uid)
+    rest = [u for u in (rest or []) if u != uid]
     held = read_agent_status(cfg)
+    next_path = cfg.data_dir / NEXT_JOB
     if held.get("open") and held.get("pid") != os.getpid() and pid_alive(held.get("pid")):
-        # The agent's browser is already open from an earlier Apply: hand it this job for a new tab.
-        (cfg.data_dir / NEXT_JOB).write_text(json.dumps({"uid": uid}), encoding="utf-8")
-        print(f"Apply agent: {job.title} at {job.company}. Handed to the agent browser that's already open; "
-              "it opens in a new tab as soon as the current application is ready for you.")
+        # The agent's browser is already open from an earlier Apply: hand it the job(s) for new tabs.
+        push_next(next_path, [uid] + rest, queue=bool(rest), front=not rest)
+        if rest:
+            print(f"Handed {1 + len(rest)} jobs to the agent browser that's already open; each opens in a new tab.")
+        else:
+            print(f"Apply agent: {job.title} at {job.company}. Handed to the agent browser that's already open; "
+                  "it opens in a new tab as soon as the current application is ready for you.")
         return
     try:
-        (cfg.data_dir / NEXT_JOB).unlink()  # a request nobody picked up
+        next_path.unlink()  # a request nobody picked up
     except OSError:
         pass
+    if rest:
+        push_next(next_path, rest, queue=True)
     pid = os.getpid()
     who = {"company": job.company, "title": job.title}
+    done = {}
     write_agent_status(cfg, state="running", pid=pid, open=True, **who)
     try:
         with AgentBrowser(cfg, log=print) as browser:
             while uid:
                 job = db.get_job(uid)
+                if job is None:  # a stale request
+                    uid = browser.wait_for_next()
+                    continue
                 who = {"company": job.company, "title": job.title}
                 write_agent_status(cfg, state="running", pid=pid, open=True, **who)
+                queued = db.in_queue(uid)
+                if queued:
+                    db.queue_set(uid, "filling")
                 try:
                     result = _apply_agent(cfg, db, uid, browser)
                 except Exception as e:  # one job going wrong shouldn't close the browser on the others
-                    from .agent import page_closed
-                    if not page_closed(e) or not browser.ctx.pages:
+                    from .agent import Result, page_closed
+                    if page_closed(e) and browser.ctx.pages:
+                        print("The job's tab closed, so I stopped that one.")
+                        result = Result(outcome="closed")
+                    elif queued:  # keep the other filled tabs open for her
+                        print(f"! {job.company}: {type(e).__name__}: {str(e).splitlines()[0][:160] if str(e) else ''}. "
+                              "Left it; the rest of your queue carries on.")
+                        db.queue_set(uid, "failed", f"{type(e).__name__}: {str(e).splitlines()[0][:160] if str(e) else ''}")
+                        uid = browser.wait_for_next()
+                        continue
+                    else:
                         raise
-                    print("The job's tab closed, so I stopped that one.")
-                    from .agent import Result
-                    result = Result(outcome="closed")
                 filled = sum(len(p["filled"]) for p in result.pages)
                 left = sum(len(p["left"]) for p in result.pages)
+                if queued and result.outcome != "submitted":
+                    db.queue_set(uid, OUTCOME_STATE.get(result.outcome, "needs_you"),
+                                 f"filled {filled}, left {left}" + (f"; {result.notes[-1][:120]}" if result.notes else ""))
                 done = dict(state=result.outcome, filled=filled, left=left, calls=result.model_calls,
                             message="; ".join(result.notes)[:300], **who)
                 write_agent_status(cfg, pid=pid, open=True, **done)
-                print("The browser stays open for you. Close its tabs (or quit it) when you're done; "
-                      "pressing Apply on another job opens that one in a new tab here.")
+                if not browser.wants_next():
+                    print("The browser stays open for you. Close its tabs (or quit it) when you're done; "
+                          "pressing Apply on another job opens that one in a new tab here.")
                 uid = browser.wait_for_next()
                 if uid:
                     print()
-        write_agent_status(cfg, open=False, **done)
+        write_agent_status(cfg, open=False, **(done or {"state": "closed", **who}))
         print("Agent browser closed.")
     except KeyboardInterrupt:
         write_agent_status(cfg, state="stopped", **who)
@@ -603,6 +628,121 @@ def cmd_dashboard(args):
         httpd.server_close()
 
 
+def cmd_autopilot(args):
+    """The morning run: find + score + inbox, then top up the queue and get each new job ready."""
+    from . import autopilot as ap
+    from datetime import datetime
+    cfg, db = _ctx(args)
+    s = ap.settings(cfg)
+    pid_file = cfg.data_dir / "run.pid"
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    pid_file.write_text(str(os.getpid()))
+    try:
+        print(f"--- autopilot {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+        if not args.no_find:
+            cmd_find(argparse.Namespace(config=args.config, source=None))
+            cmd_score(argparse.Namespace(config=args.config, no_llm=args.no_llm, rescore=False))
+            if cfg.tracker.get("username"):
+                try:
+                    cmd_track(argparse.Namespace(config=args.config, source_path=None, no_import=False))
+                except Exception as e:
+                    print(f"Inbox check skipped: {e}")
+        print(f"Getting up to {s['per_day']} jobs ready (score {s['min_score']}+):")
+        added, failed = ap.top_up(db, cfg)
+        line = ap.summary(db, added)
+        print(line)
+        if failed:
+            print(f"{len(failed)} couldn't be got ready; they're in the queue with the reason.")
+        cmd_report(argparse.Namespace(config=args.config, open=False))
+        if s["notify"] and added and not args.quiet:
+            ap.notify(f"{len(added)} new job{'s' if len(added) != 1 else ''} ready. Open the dashboard and press "
+                      "Fill all.")
+    finally:
+        try:
+            pid_file.unlink()
+        except OSError:
+            pass
+    if s["fill"] == "morning" and not args.no_fill:
+        _fill_queue(cfg, db)
+
+
+def _fill_queue(cfg, db) -> bool:
+    rows = [r for r in db.queue_rows() if r["state"] in ("waiting", "failed")]
+    if not rows:
+        print("Nothing in your queue is waiting to be filled.")
+        return False
+    uids = [r["uid"] for r in rows]
+    print(f"Filling {len(uids)} job{'s' if len(uids) != 1 else ''} from your queue, each in its own tab. "
+          "Every one stops before Submit.")
+    cmd_apply_agent(cfg, db, uids[0], rest=uids[1:])
+    return True
+
+
+def cmd_queue(args):
+    from .autopilot import STATE_TEXT
+    cfg, db = _ctx(args)
+    if args.action == "fill":
+        _fill_queue(cfg, db)
+        return
+    if args.action == "skip":
+        if not args.id:
+            sys.exit("Which job? openapply queue skip <id>")
+        uid = _resolve(db, args.id)
+        if db.status(uid) in ("new", "shortlisted", "kit_ready"):
+            db.set_status(uid, "skipped", note="skipped from the autopilot queue", force=True)
+        job = db.get_job(uid)
+        print(f"Skipped {job.title} at {job.company}. It won't come back to your queue.")
+        return
+    rows = db.queue_rows(open_only=not args.all)
+    if not rows:
+        print("Your queue is empty. Run `openapply autopilot` to add your best new matches.")
+        return
+    for r in rows:
+        print(f"{r['dedupe_key'][:7]}  {r['score'] or 0:>3}  {r['company'][:20]:<20} {r['title'][:44]:<44} "
+              f"{STATE_TEXT.get(r['state'], r['state'])}")
+        if r["detail"] and r["state"] not in ("waiting", "applied", "skipped"):
+            print(f"           {r['detail'][:110]}")
+
+
+def cmd_schedule(args):
+    """Write the daily job for your Mac (launchd) and print the two commands that turn it on. Nothing is
+    installed until you run them."""
+    from . import autopilot as ap
+    cfg, _ = _ctx(args)
+    plist_name = f"{ap.LABEL}.plist"
+    agents = Path.home() / "Library" / "LaunchAgents"
+    if args.off:
+        if sys.platform == "darwin":
+            print("To turn the morning autopilot off, run these two lines:\n"
+                  f"  launchctl unload ~/Library/LaunchAgents/{plist_name}\n"
+                  f"  rm ~/Library/LaunchAgents/{plist_name}")
+        else:
+            print("Remove the openapply autopilot line with `crontab -e`.")
+        return
+    at = args.at or str(ap.settings(cfg)["at"])
+    try:
+        hour, minute = ap.parse_time(at)
+    except ValueError as e:
+        sys.exit(str(e))
+    python = sys.executable
+    if sys.platform != "darwin" and not args.mac:
+        print("Add this line with `crontab -e` to run the autopilot each day:\n  "
+              + ap.cron_line(python, cfg.path, hour, minute, cfg.data_dir / "autopilot.log"))
+        return
+    out = cfg.data_dir / plist_name
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    out.write_text(ap.launchd_plist(python, cfg.path, hour, minute, cfg.data_dir.resolve() / "autopilot.log"),
+                   encoding="utf-8")
+    loaded = (agents / plist_name).exists()
+    print(f"Wrote {out}: runs the autopilot at {hour:02d}:{minute:02d} each day (or when your Mac wakes, if it "
+          "was asleep then).\nTo turn it on, run these lines:")
+    if loaded:
+        print(f"  launchctl unload ~/Library/LaunchAgents/{plist_name}")
+    print(f"  mkdir -p ~/Library/LaunchAgents && cp '{out}' ~/Library/LaunchAgents/\n"
+          f"  launchctl load ~/Library/LaunchAgents/{plist_name}")
+    print("Its output goes to data/autopilot.log. Try it once now with: openapply autopilot")
+
+
 def cmd_run(args):
     cfg, db = _ctx(args)
     cmd_find(argparse.Namespace(config=args.config, source=None))
@@ -697,6 +837,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--no-open", action="store_true", help="don't open a browser")
     s.add_argument("--filters", action="store_true", help="open straight to the Filters page")
     s.set_defaults(fn=cmd_dashboard)
+    s = sub.add_parser("autopilot", help="the daily run: find new jobs, queue your best matches, get each ready")
+    s.add_argument("--no-find", action="store_true", help="skip finding and scoring; only top up the queue")
+    s.add_argument("--no-llm", action="store_true", help="score without model calls")
+    s.add_argument("--no-fill", action="store_true", help="don't fill forms now, even with autopilot.fill: morning")
+    s.add_argument("--quiet", action="store_true", help="no Mac notification")
+    s.set_defaults(fn=cmd_autopilot)
+    s = sub.add_parser("queue", help="your autopilot queue: list it, fill it, or skip a job")
+    s.add_argument("action", nargs="?", choices=["list", "fill", "skip"], default="list")
+    s.add_argument("id", nargs="?", help="for skip: the job's id or words from its company and title")
+    s.add_argument("--all", action="store_true", help="include jobs you applied to, skipped, or that closed")
+    s.set_defaults(fn=cmd_queue)
+    s = sub.add_parser("schedule", help="set up the autopilot to run each morning on your Mac")
+    s.add_argument("--at", help="time of day, like 08:30 (default: autopilot.at, 08:30)")
+    s.add_argument("--off", action="store_true", help="show how to turn it off")
+    s.add_argument("--mac", action="store_true", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_schedule)
     s = sub.add_parser("run", help="find + score + track + report")
     s.add_argument("--no-llm", action="store_true")
     s.add_argument("--open", action="store_true")

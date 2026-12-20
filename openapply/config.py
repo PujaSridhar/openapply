@@ -76,6 +76,14 @@ DEFAULTS: dict[str, Any] = {
             "extra_hosts": [],            # more career-site hosts it may sign in to, e.g. careers.example.com
         },
     },
+    # The daily autopilot (openapply autopilot; openapply schedule sets it up each morning).
+    "autopilot": {
+        "per_day": 10,          # most jobs waiting in your queue at once
+        "min_score": None,      # blank = search.min_score
+        "fill": "dashboard",    # dashboard = you press Fill all; morning = fill right after the morning run
+        "notify": True,         # a Mac notification when new jobs are queued
+        "at": "08:30",          # the time `openapply schedule` sets up
+    },
     "tracker": {
         "imap_host": "imap.gmail.com",
         "imap_port": 993,

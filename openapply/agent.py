@@ -409,7 +409,7 @@ class AgentModel:
 
 @dataclass
 class Result:
-    outcome: str = ""  # ready | submitted | stopped | stalled | too_many_pages | no_form | closed
+    outcome: str = ""  # ready | submitted | stopped | stalled | too_many_pages | no_form | closed | needs_you
     pages: list[dict] = field(default_factory=list)
     model_calls: int = 0
     notes: list[str] = field(default_factory=list)
@@ -451,8 +451,22 @@ def run_agent(page, job, **kw) -> Result:
 def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_upload: Path | None,
            model: AgentModel | None, db, track: str, years: float = 0, location: str = "",
            extra_skills: dict | None = None, max_pages: int = 12, log=print, wants_next=None,
-           signer=None) -> Result:
+           signer=None, move_on=None) -> Result:
+    """`move_on` (optional) returns True while more jobs from the autopilot queue wait. A page that needs
+    her (her own sign-in, a required question, no form yet) then stays as it is in its tab, with a note,
+    and the next job starts, so one stuck form doesn't hold up the rest."""
     stalls = no_form = 0
+    wait = {"interrupt": move_on} if move_on else {}
+
+    def left_for_you(why: str) -> Result:
+        log(f"  left for you so the next job in your queue can start: {why}")
+        note = getattr(page, "note", None)
+        if note:
+            note(f"Left for you: {why}. I moved on to the next job in your queue. Finish this page yourself; "
+                 "on later pages press Next yourself, and press Submit when it's done.")
+        res.outcome = "needs_you"
+        res.notes.append(why)
+        return res
     allowed_text = json.dumps(facts, ensure_ascii=False) + f" {years:g}"
     for _ in range(max_pages):
         snap = page.scan()
@@ -476,7 +490,9 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
                     continue
             log("  this sign-in step is yours" + (f": {why}" if why else ""))
             choice = page.pause((why + " " if why else "") + "Sign in or create your account here yourself. "
-                                "When the application form shows, press Continue.", ["Continue", "Stop"])
+                                "When the application form shows, press Continue.", ["Continue", "Stop"], **wait)
+            if choice == "next":
+                return left_for_you("the sign-in is yours" + (f" ({why})" if why else ""))
             if choice != "Continue":
                 log("  the tab was closed" if choice == "closed" else "  you pressed Stop")
                 res.outcome = "stopped"
@@ -493,7 +509,9 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
             choice = page.pause("I can't see an application form yet, so nothing is filled. If the site asks you to "
                                 "sign in or create an account, do that yourself. If there's an Apply or Apply "
                                 "Manually button, press it. When the form's first page shows, press Continue.",
-                                ["Continue", "Stop"])
+                                ["Continue", "Stop"], **wait)
+            if choice == "next":
+                return left_for_you("no application form showed yet (often a sign-in or Apply button comes first)")
             if choice != "Continue":
                 res.outcome = "no_form"
                 return res
@@ -563,11 +581,20 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
                 return res
             if choice == "closed":
                 log("  the tab was closed")
+            if choice == "next":  # the next job is opening in a new tab; this one stays filled for her
+                note = getattr(page, "note", None)
+                if note:
+                    note("Ready for you. Read every answer, fill anything outlined in orange, solve any check, then "
+                         "press Submit yourself. Afterwards press Mark applied next to this job on the dashboard "
+                         "(I've moved on to the next job).")
             res.outcome = "ready"
             return res
         if any(s.required for s in left):
             choice = page.pause("Some required questions on this page are yours (outlined in orange). "
-                                f"Answer them, then press Continue and I'll press {nxt}.", ["Continue", "Stop"])
+                                f"Answer them, then press Continue and I'll press {nxt}.", ["Continue", "Stop"],
+                                **wait)
+            if choice == "next":
+                return left_for_you(f"required questions on page {len(res.pages)} are yours")
             if choice != "Continue":
                 res.outcome = "stopped"
                 return res
@@ -582,7 +609,9 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
                 res.outcome = "stalled"
                 return res
             choice = page.pause("The form didn't move past this page, usually because a required answer is "
-                                "missing. Fix it, then press Continue.", ["Continue", "Stop"])
+                                "missing. Fix it, then press Continue.", ["Continue", "Stop"], **wait)
+            if choice == "next":
+                return left_for_you(f"page {len(res.pages)} didn't move on; a required answer is probably missing")
             if choice != "Continue":
                 res.outcome = "stopped"
                 return res
@@ -997,6 +1026,13 @@ class BrowserPage:
             pass
         wait_for_fields(self.page, 8)
 
+    def note(self, message: str) -> None:
+        """Leave a note in the page without waiting for a press (its OK button only closes it)."""
+        try:
+            self.page.evaluate(BANNER_JS, [message, ["OK"]])
+        except Exception:
+            pass
+
     def pause(self, message: str, choices: list[str], interrupt=None) -> str:
         """Show a banner in the page and wait for a press. Survives page changes; closing the tab stops.
 
@@ -1162,17 +1198,60 @@ def browser_lock(browser_dir: Path) -> str:
     return "cleared"
 
 
+# A job's id, like greenhouse:stripe:12345. It's only ever looked up in your database, never run or opened.
+UID = re.compile(r"[\w:.@/-]{1,200}")
+
+
+def _read_next(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    uids = data.get("uids") if isinstance(data.get("uids"), list) else [data.get("uid")]
+    return {"uids": [u for u in uids if isinstance(u, str) and UID.fullmatch(u)], "queue": bool(data.get("queue"))}
+
+
+def _write_next(path: Path, data: dict) -> None:
+    path = Path(path)
+    if not data.get("uids"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data), encoding="utf-8")
+    os.replace(tmp, path)  # the agent never reads half a file
+
+
+def push_next(path: Path, uids: list[str], *, queue: bool = False, front: bool = False) -> None:
+    """Ask the open agent browser to take these jobs, each in a new tab. A job pressed by hand goes first;
+    a queue (`openapply queue fill`) goes after what's already waiting."""
+    data = _read_next(path)
+    have = data.get("uids") or []
+    new = [u for u in uids if u not in have]
+    data["uids"] = new + have if front else have + new
+    data["queue"] = bool(data.get("queue")) or queue
+    _write_next(path, data)
+
+
 def take_next(path: Path) -> str | None:
-    """The job a later Apply asked for, if any (and forget the request)."""
-    try:
-        uid = json.loads(Path(path).read_text(encoding="utf-8")).get("uid")
-    except (OSError, ValueError, AttributeError):
+    """The next job asked for, if any (and forget that one request)."""
+    data = _read_next(path)
+    if not data.get("uids"):
+        _write_next(path, {})
         return None
-    try:
-        Path(path).unlink()
-    except OSError:
-        pass
-    return uid if isinstance(uid, str) and re.fullmatch(r"[0-9a-f]{4,64}", uid) else None
+    uid = data["uids"].pop(0)
+    _write_next(path, data)
+    return uid
+
+
+def queue_waiting(path: Path) -> bool:
+    """More jobs from the autopilot queue are waiting for a tab."""
+    data = _read_next(path)
+    return bool(data.get("uids")) and data.get("queue", False)
 
 
 class AgentBrowser:
@@ -1223,7 +1302,10 @@ class AgentBrowser:
         return self.ctx.new_page()
 
     def wants_next(self) -> bool:
-        return self.next_path.exists()
+        return bool(_read_next(self.next_path).get("uids"))
+
+    def queue_waiting(self) -> bool:
+        return queue_waiting(self.next_path)
 
     def wait_for_next(self) -> str | None:
         """Keep the window open for her. Returns the next job asked for, or None once every tab is closed."""
@@ -1532,7 +1614,7 @@ def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answer
                      years=float(cfg.profile.get("years_experience") or 0),
                      location=cfg.profile.get("location", ""), extra_skills=cfg.search.get("extra_skills"),
                      max_pages=int(cfg.agent.get("max_pages") or 12), log=log, wants_next=browser.wants_next,
-                     signer=SignIn(cfg, log))
+                     signer=SignIn(cfg, log), move_on=browser.queue_waiting)
 
 
 def write_log(result: Result, out_dir: Path) -> Path:

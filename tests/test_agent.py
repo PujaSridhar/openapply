@@ -546,7 +546,8 @@ def test_apply_hands_its_job_to_the_open_agent_browser(setup, capsys):
     db.upsert_jobs([j])
     write_agent_status(cfg, state="ready", open=True, pid=os.getppid(), company="X", title="Y")
     cmd_apply_agent(cfg, db, j.uid)  # would start a browser if it didn't hand over
-    assert json.loads((cfg.data_dir / "agent-next.json").read_text()) == {"uid": j.uid}
+    from openapply.agent import take_next
+    assert take_next(cfg.data_dir / "agent-next.json") == j.uid  # a real id, with its colons
     assert "new tab" in capsys.readouterr().out
 
 

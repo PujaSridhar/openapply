@@ -112,6 +112,16 @@ agent:
     create_accounts: false    # true: fill a site's create-account form; the terms box and button stay yours
     extra_hosts: []           # more career-site hosts it may sign in to, e.g. [careers.example.com]
 
+# The daily autopilot: `openapply autopilot` finds new jobs, adds your best matches to a queue and
+# makes each one's tailored resume. Press Fill all on the dashboard to fill them, each in its own tab;
+# every form stops before Submit. `openapply schedule` sets it up to run each morning.
+autopilot:
+  per_day: 10             # most jobs waiting in your queue at once
+  min_score:              # blank = search.min_score above
+  fill: dashboard         # dashboard = you press Fill all; morning = fill right after the morning run
+  notify: true            # a Mac notification when new jobs are queued
+  at: "08:30"             # the time `openapply schedule` sets up
+
 # Optional: read your inbox (read-only) to track replies, assessments and interviews.
 # Gmail: turn on 2-Step Verification, create an app password at
 # https://myaccount.google.com/apppasswords, then save it with `openapply creds mail`

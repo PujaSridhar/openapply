@@ -29,6 +29,12 @@ STATUSES = [
 STATUS_RANK = {s: i for i, s in enumerate(STATUSES)}
 STATUS_RANK.update({"rejected": 50, "offer": 60, "skipped": -1, "withdrawn": 55})
 
+# The autopilot queue: waiting = prepared, not filled yet; filling; ready = filled, Submit is hers;
+# needs_you = left part-way (her sign-in, a required question); no_form; failed.
+# Applied, skipped and closed come from the job itself.
+QUEUE_OPEN = ("waiting", "filling", "ready", "needs_you", "no_form", "failed")
+APPLIED_LIKE = ("applied", "oa", "interview", "offer", "rejected", "withdrawn")
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     uid TEXT PRIMARY KEY,
@@ -75,6 +81,14 @@ CREATE TABLE IF NOT EXISTS model_calls (
 CREATE TABLE IF NOT EXISTS answers (
     track TEXT, label TEXT, options TEXT, value TEXT, updated TEXT,
     PRIMARY KEY (track, label, options)
+);
+
+CREATE TABLE IF NOT EXISTS queue (
+    uid TEXT PRIMARY KEY REFERENCES jobs(uid),
+    added TEXT, updated TEXT,
+    state TEXT DEFAULT 'waiting',
+    detail TEXT DEFAULT '',
+    resume TEXT DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS llm_cache (
@@ -303,6 +317,46 @@ class DB:
         self.conn.execute("INSERT OR REPLACE INTO answers (track, label, options, value, updated) VALUES (?,?,?,?,?)",
                           (track, label, options, value, now_iso()))
         self.conn.commit()
+
+    # ---- the autopilot queue --------------------------------------------------------------
+    def queue_add(self, uid: str, resume: str = "", detail: str = "") -> bool:
+        now = now_iso()
+        cur = self.conn.execute("INSERT OR IGNORE INTO queue (uid, added, updated, state, detail, resume) "
+                                "VALUES (?,?,?,?,?,?)", (uid, now, now, "waiting", detail, resume))
+        self.conn.commit()
+        return cur.rowcount == 1
+
+    def queue_set(self, uid: str, state: str, detail: str | None = None) -> None:
+        if state not in QUEUE_OPEN:
+            raise ValueError(f"Unknown queue state {state}")
+        if detail is None:
+            self.conn.execute("UPDATE queue SET state=?, updated=? WHERE uid=?", (state, now_iso(), uid))
+        else:
+            self.conn.execute("UPDATE queue SET state=?, detail=?, updated=? WHERE uid=?",
+                              (state, detail, now_iso(), uid))
+        self.conn.commit()
+
+    def in_queue(self, uid: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM queue WHERE uid=?", (uid,)).fetchone() is not None
+
+    def queue_rows(self, open_only: bool = True) -> list[dict]:
+        """The queue with each job's real state: a job you applied to, skipped or that closed drops out."""
+        rows = self.conn.execute(
+            """SELECT q.*, j.company, j.title, j.url, j.dedupe_key, j.active, s.total AS score, s.track,
+                      a.status FROM queue q JOIN jobs j ON j.uid=q.uid LEFT JOIN scores s ON s.uid=q.uid
+                      LEFT JOIN applications a ON a.uid=q.uid ORDER BY q.added, s.total DESC""").fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if d["status"] in APPLIED_LIKE:
+                d["state"] = "applied"
+            elif d["status"] == "skipped":
+                d["state"] = "skipped"
+            elif not d["active"]:
+                d["state"] = "closed"
+            if not open_only or d["state"] in QUEUE_OPEN:
+                out.append(d)
+        return out
 
 
 def row_to_job(row) -> Job:

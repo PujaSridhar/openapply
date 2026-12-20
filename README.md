@@ -59,6 +59,9 @@ built around the opposite choices:
 6. **Dashboard** – `data/report.html`: what needs you (assessments, interviews,
    follow-ups due), best new matches, all applications, response rate, and why
    jobs were filtered out.
+7. **Autopilot** – each morning: find, score, and queue your best new matches with
+   a resume made for each. Press Fill all and each opens filled in its own tab,
+   stopped before Submit (see "The daily autopilot" below).
 
 ## Quick start (Mac or Linux)
 
@@ -416,9 +419,40 @@ To check that your saved login works on a site that asks you to sign in first (W
 
 If anything crashes, OpenApply prints one line and keeps the details in `data/errors.log`.
 
+### The daily autopilot
+
+Each morning the autopilot finds new jobs, scores them, and adds your best new matches to a queue,
+up to `autopilot.per_day` (10) waiting at a time. For each one it writes the kit and the resume made
+for that job. That costs no model calls. You open the dashboard, press **Fill all**, and each job opens
+in its own tab of the agent's browser, filled and stopped before Submit. You read each one and press
+Submit yourself.
+
+```bash
+openapply autopilot          # try it once now: finds jobs and fills up your queue
+openapply queue              # what's in the queue and where each job stands
+openapply queue fill         # the same as Fill all on the dashboard
+openapply queue skip <id>    # drop a job; it won't come back
+openapply schedule --at 08:30   # writes the Mac's daily job and prints the two lines that turn it on
+```
+
+`openapply schedule` installs nothing by itself: it writes `data/com.openapply.autopilot.plist` and
+prints the `cp` and `launchctl load` lines for you to run. If your Mac is asleep at that time, the run
+happens when it wakes. Its output goes to `data/autopilot.log`, and a Mac notification says how many
+jobs are ready. `openapply schedule --off` shows how to turn it off.
+
+When a job needs you part-way (your own sign-in, a required question, a form that didn't show), it
+stays in its tab with a note, and the next job starts, so one stuck form doesn't hold up the rest. The
+queue marks it "Part-filled". Fill again on the dashboard reopens it. Mark applied (or the tracker,
+from your inbox) takes a job out of the queue once you've submitted it.
+
+Filling waits for your Fill all press by default: a form filled at 8 AM while you're away can time
+out before you get to it, and a sign-in or a human check would sit waiting. Set `autopilot.fill:
+morning` to fill straight after the morning run anyway.
+
 ### Run it on a schedule
 
-- **Mac or Linux:** `examples/run-daily.sh` with cron, or the launchd file
+- **The autopilot on a Mac:** `openapply schedule` (above).
+- **Mac or Linux, finding only:** `examples/run-daily.sh` with cron, or the launchd file
   `examples/com.openapply.daily.plist`.
 - **GitHub Actions** (use a private repo): `examples/github-actions/openapply.yml`.
 
@@ -445,6 +479,9 @@ If anything crashes, OpenApply prints one line and keeps the details in `data/er
 | `dashboard` | open the dashboard and Filters page in your browser (`--filters`, `--port`) |
 | `report` | write the dashboard as a static file (`--open`) |
 | `run` | find + score + track + report |
+| `autopilot` | the daily run: find + score + track, then queue your best new matches and make each one's resume (`--no-find`) |
+| `queue [fill\|skip <id>]` | list the autopilot queue, fill all of it (each job in its own tab, stops before Submit), or skip a job |
+| `schedule` | write the Mac's daily autopilot job and print the lines that turn it on (`--at 08:30`, `--off`) |
 
 ## Privacy
 

@@ -8,6 +8,8 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .autopilot import STATE_TEXT
+from .autopilot import settings as autopilot_settings
 from .db import STATUSES
 from .filters import hours_old
 
@@ -54,6 +56,9 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
             elif h <= age_days * 24:
                 kept.append(r)
         rows = kept
+    queue = db.queue_rows()
+    queued = {r["uid"] for r in queue}
+    rows = [r for r in rows if r["uid"] not in queued]  # shown once, in the queue
     matches = rows[:limit]
 
     since = (now - timedelta(days=14)).isoformat()
@@ -89,7 +94,8 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
             "min_score": min_score, "generated": now, "age_days": age_days, "undated": undated,
             "show_track": len(cfg.tracks()) > 1, "calls": db.calls_by_provider(), "agent": agent_status(cfg),
             "providers": [str(x).lower() for x in cfg.agent.get("providers") or []],
-            "limits": {k.lower(): v for k, v in (cfg.agent.get("daily_limit") or {}).items()}}
+            "limits": {k.lower(): v for k, v in (cfg.agent.get("daily_limit") or {}).items()},
+            "queue": queue, "per_day": autopilot_settings(cfg)["per_day"]}
 
 
 AGENT_NOTICES = {
@@ -105,7 +111,18 @@ AGENT_NOTICES = {
     "finding_already": "A search is already running. This page reloads by itself when it's done.",
     "nojob": "That job wasn't found. Reload the page and try again.",
     "marked": "Marked as applied. The tracker will pick up replies.",
+    "filling": "Filling your queue: each job opens in its own tab of the agent's browser and stops before "
+               "Submit. A job that needs you (a sign-in, a required question) is left in its tab and the next one "
+               "starts. This page updates as it goes.",
+    "filling_queued": "The agent's browser is already open, so your queue goes there, each job in a new tab.",
+    "queue_empty": "Nothing in your queue is waiting to be filled.",
+    "skipped": "Skipped. That job won't come back to your queue.",
+    "autopilot": "The autopilot is finding new jobs and getting your queue ready. This takes a few minutes; "
+                 "this page reloads by itself.",
 }
+
+
+QUEUE_NOTICES = ("filling", "filling_queued", "queue_empty", "skipped", "autopilot")
 
 
 def agent_status(cfg) -> dict | None:
@@ -136,10 +153,63 @@ def agent_line(st: dict | None) -> str:
         "stalled": f"Last Apply: {job}. Filled {filled}, then the form didn't move on; the rest is yours.",
         "too_many_pages": f"Last Apply: {job}. Filled {filled} over many pages; the rest is yours.",
         "stopped": f"Last Apply: {job}. You stopped it.",
+        "needs_you": f"Last Apply: {job}. Filled {filled}, then left it in its tab for you so the next job in "
+                     "your queue could start.",
         "closed": f"Last Apply: {job}. Its tab closed before you pressed \"I submitted it\". If you did submit "
                   "it, press Mark applied next to it.",
         "error": f"Last Apply: {job} didn't start: {msg}",
     }.get(st.get("state"), "") + (f" ({msg})" if msg and st.get("state") not in ("error",) else "") + still_open
+
+
+def queue_section(data: dict, served: bool, token: str) -> list[str]:
+    rows = data.get("queue") or []
+    waiting = sum(1 for r in rows if r["state"] in ("waiting", "failed"))
+    out = [f"<h2>Your queue <span class='muted'>({len(rows)} of up to {data.get('per_day', 10)})</span></h2>"]
+    hidden = lambda name, val: f"<input type='hidden' name='{name}' value='{_e(val)}'>"
+    if served and token:
+        if waiting:
+            out.append(f"<form method='post' action='/queue/fill' class='apply'>{hidden('token', token)}"
+                       f"<button type='submit'>Fill all {waiting}</button><span class='muted'> each opens in its own "
+                       "tab and stops before Submit; you review and press Submit</span></form>")
+        busy = " (running now)" if data.get("finding") else ""
+        out.append(f"<form method='post' action='/autopilot' class='apply'>{hidden('token', token)}"
+                   f"<button type='submit' class='secondary'>Run autopilot now</button><span class='muted'> finds new "
+                   f"jobs and tops the queue up with your best matches{busy}</span></form>")
+    if not rows:
+        out.append("<p class='muted'>Nothing queued. The autopilot adds your best new matches here each morning "
+                   "once it's scheduled (<code>openapply schedule</code>)" +
+                   (", or press Run autopilot now." if served and token else ". Run <code>openapply autopilot</code> "
+                    "to try it now.") + "</p>")
+        return out
+    show_track = data.get("show_track")
+    out.append("<table><tr><th>Id</th><th>Score</th><th>Job</th>" + ("<th>Resume</th>" if show_track else "")
+               + "<th>Where it stands</th><th></th></tr>")
+    for r in rows:
+        ref = (r["dedupe_key"] or "")[:7]
+        state = STATE_TEXT.get(r["state"], r["state"])
+        detail = r["detail"] if r["state"] not in ("waiting",) and r["detail"] else ""
+        buttons = ""
+        if served and token:
+            if r["state"] in ("ready", "needs_you", "no_form"):
+                buttons += (f"<form method='post' action='/mark' class='apply'>{hidden('token', token)}"
+                            f"{hidden('job', ref)}<button type='submit' class='secondary'>Mark applied</button></form>")
+            if r["state"] in ("waiting", "failed", "no_form", "needs_you"):
+                buttons += (f"<form method='post' action='/apply' class='apply'>{hidden('token', token)}"
+                            f"{hidden('job', ref)}<button type='submit' class='secondary'>"
+                            f"{'Apply' if r['state'] in ('waiting', 'failed') else 'Fill again'}</button></form>")
+            buttons += (f"<form method='post' action='/queue/skip' class='apply'>{hidden('token', token)}"
+                        f"{hidden('job', ref)}<button type='submit' class='secondary'>Skip</button></form>")
+        out.append(f"<tr><td><code>{_e(ref)}</code></td><td>{_e(r['score'] or '')}</td>"
+                   f"<td><a href='{_e(r['url'])}' target='_blank' rel='noopener'>{_e(r['title'])}</a>"
+                   f"<div class='muted'>{_e(r['company'])}</div></td>"
+                   + (f"<td>{_e(r['track'] or '')}</td>" if show_track else "")
+                   + f"<td>{_e(state)}" + (f"<div class='muted' style='font-size:13px'>{_e(detail)}</div>" if detail else "")
+                   + f"</td><td>{buttons}</td></tr>")
+    out.append("</table>")
+    if not (served and token):
+        out.append("<p class='muted'>Fill them with <code>openapply queue fill</code>, or press Fill all after "
+                   "<code>openapply dashboard</code>.</p>")
+    return out
 
 
 def calls_line(data: dict) -> str:
@@ -173,7 +243,8 @@ NAV_CSS = ("nav{display:flex;gap:14px;margin-bottom:18px;flex-wrap:wrap}nav a{co
            "form.apply{margin-top:8px;font-size:13px}form.apply button{font:inherit;font-weight:600;border:0;"
            "border-radius:7px;padding:5px 14px;background:var(--accent);color:#fff;cursor:pointer}"
            "form.apply button.secondary{background:var(--line);color:var(--fg)}"
-           ".notice{background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px 12px}")
+           ".notice{background:var(--card);border:1px solid var(--accent);border-radius:8px;padding:8px 12px}"
+           "td form.apply{display:inline-block;margin:2px 4px 2px 0}")
 
 
 def render_html(data: dict, served: bool = False, token: str = "", notice: str = "") -> str:
@@ -181,7 +252,8 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
     rate = f"{round(100 * data['responded'] / data['applied_total'])}%" if data["applied_total"] else "–"
     out = ["<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
            + ("<meta http-equiv='refresh' content='20'>" if served and (
-               (data.get("agent") or {}).get("state") == "running" or data.get("finding")) else "") +
+               (data.get("agent") or {}).get("state") == "running" or data.get("finding")
+               or any(r["state"] == "filling" for r in data.get("queue") or [])) else "") +
            f"<title>OpenApply</title><style>{CSS}{NAV_CSS}</style></head><body><main>",
            ("<nav><a href='/' class='on'>Dashboard</a><a href='/settings'>Filters</a><a href='/setup'>Setup</a></nav>"
             if served else ""),
@@ -195,11 +267,15 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
         out.insert(-1, f"<form method='post' action='/run' class='apply'><input type='hidden' name='token' "
                        f"value='{_e(token)}'><button type='submit'>Find jobs</button><span class='muted'> fetches "
                        f"new postings, scores them and checks your inbox{busy}</span></form>")
-    for label, val in (("New matches", len(data["matches"])), ("Applied", data["applied_total"]),
+    for label, val in (("In your queue", len(data.get("queue") or [])), ("New matches", len(data["matches"])), ("Applied", data["applied_total"]),
                        ("Assessments", p.get("oa", 0)), ("Interviews", p.get("interview", 0)),
                        ("Response rate", rate)):
         out.append(f"<div class='stat'><span class='muted'>{label}</span><b>{_e(val)}</b></div>")
     out.append("</div>")
+
+    if served and notice in AGENT_NOTICES and notice in QUEUE_NOTICES:
+        out.append(f"<p class='notice' style='margin-top:16px'>{_e(AGENT_NOTICES[notice])}</p>")
+    out += queue_section(data, served, token)
 
     out.append("<h2>Needs you</h2>")
     if data["needs"] or data["follow"]:
@@ -216,7 +292,7 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
         out.append("<p class='muted'>Nothing waiting on you.</p>")
 
     out.append(f"<h2>Best new matches <span class='muted'>(score {data['min_score']}+)</span></h2>")
-    if served and notice in AGENT_NOTICES:
+    if served and notice in AGENT_NOTICES and notice not in QUEUE_NOTICES:
         out.append(f"<p class='notice'>{_e(AGENT_NOTICES[notice])}</p>")
     if served and token and agent_line(data.get("agent")):
         out.append(f"<p class='notice'>{_e(agent_line(data.get('agent')))}</p>")

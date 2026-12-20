@@ -532,6 +532,71 @@ def start_run(config_path: Path, popen=None) -> str:
     return "finding"
 
 
+def _background(config_path: Path, args: list[str], log_name: str, popen=None):
+    import subprocess
+    import sys
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    log = open(cfg.data_dir / log_name, "a", encoding="utf-8")
+    return cfg, (popen or subprocess.Popen)(
+        [sys.executable, "-u", "-m", "openapply.cli", "--config", str(config_path), *args],
+        stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
+        cwd=str(Path(config_path).parent), env={**os.environ, "PYTHONUNBUFFERED": "1"})
+
+
+def start_autopilot(config_path: Path, popen=None) -> str:
+    """`openapply autopilot --no-fill` in the background (Run autopilot now)."""
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    if run_busy(cfg):
+        return "finding_already"
+    cfg, proc = _background(config_path, ["autopilot", "--no-fill", "--quiet"], "autopilot.log", popen)
+    (cfg.data_dir / RUN_PID).write_text(str(getattr(proc, "pid", 0)))
+    return "autopilot"
+
+
+def start_queue_fill(config_path: Path, popen=None) -> str:
+    """Fill all: `openapply queue fill` in the background; each job gets its own tab."""
+    import importlib.util
+    from .db import DB
+    if popen is None and importlib.util.find_spec("playwright") is None:
+        return "noplaywright"
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    db = DB(cfg.db_path)
+    try:
+        waiting = [r for r in db.queue_rows() if r["state"] in ("waiting", "failed")]
+    finally:
+        db.close()
+    if not waiting:
+        return "queue_empty"
+    open_already = False
+    try:
+        st = json.loads((cfg.data_dir / "agent-status.json").read_text(encoding="utf-8"))
+        from .agent import pid_alive
+        open_already = bool(st.get("open") and pid_alive(st.get("pid")))
+    except (OSError, ValueError, AttributeError):
+        pass
+    _, proc = _background(config_path, ["queue", "fill"], "agent.log", popen)
+    _AGENT["proc"] = proc
+    return "filling_queued" if open_already else "filling"
+
+
+def skip_job(config_path: Path, ref: str) -> str:
+    from .db import DB
+    if not re.fullmatch(r"[0-9a-f]{4,40}", ref or ""):
+        return "nojob"
+    cfg = Config(yaml.safe_load(Path(config_path).read_text(encoding="utf-8")) or {}, Path(config_path))
+    db = DB(cfg.db_path)
+    try:
+        uid = db.find_uid(ref)
+        if not uid:
+            return "nojob"
+        if db.status(uid) in ("new", "shortlisted", "kit_ready"):
+            db.set_status(uid, "skipped", note="skipped from the autopilot queue", force=True)
+    finally:
+        db.close()
+    return "skipped"
+
+
 def make_handler(config_path: Path, token: str):
     config_path = Path(config_path)
 
@@ -595,7 +660,8 @@ def make_handler(config_path: Path, token: str):
 
         def do_POST(self):
             path = urlparse(self.path).path
-            if not self._local_host() or path not in ("/settings", "/apply", "/mark", "/run", *SETUP_POSTS):
+            if not self._local_host() or path not in ("/settings", "/apply", "/mark", "/run", "/autopilot",
+                                                    "/queue/fill", "/queue/skip", *SETUP_POSTS):
                 return self._send(403, "Forbidden", "text/plain")
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
@@ -618,6 +684,13 @@ def make_handler(config_path: Path, token: str):
                 return self._send(200, self._setup_page(setup_post(config_path, path, form, parts)))
             if path == "/run":
                 code = start_run(config_path)
+                return self._send(303, "", headers={"Location": f"/?agent={code}"})
+            if path == "/autopilot":
+                return self._send(303, "", headers={"Location": f"/?agent={start_autopilot(config_path)}"})
+            if path == "/queue/fill":
+                return self._send(303, "", headers={"Location": f"/?agent={start_queue_fill(config_path)}"})
+            if path == "/queue/skip":
+                code = skip_job(config_path, (form.get("job") or [""])[0])
                 return self._send(303, "", headers={"Location": f"/?agent={code}"})
             if path == "/mark":
                 code = mark_applied(config_path, (form.get("job") or [""])[0])
