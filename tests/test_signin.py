@@ -222,3 +222,56 @@ def test_greenhouse_code_and_waiting():
     f = mailcode.wait_for_code({"username": "alex@example.com"}, page, ASKED, seconds=0,
                                fetch=lambda _: [], sleep=lambda s: None)
     assert f.kind == "none"
+
+
+WORKDAY_WAYS_IN = """<!doctype html><body>
+<div aria-hidden="true"><button data-automation-id="utilityButtonSignIn" onclick="hit('header')">Sign In</button></div>
+<div role="dialog" aria-modal="true" id="box">
+  <div id="ways">
+    <button data-automation-id="AppleSignInButton" type="button" onclick="hit('apple')">Sign in with Apple</button>
+    <button data-automation-id="GoogleSignInButton" type="button" onclick="hit('google')">Sign in with Google</button>
+    <button data-automation-id="LinkedInSignInButton" type="button" onclick="hit('linkedin')">Sign in with LinkedIn</button>
+    <button data-automation-id="SignInWithEmailButton" onclick="hit('email'); showForm()">Sign in with email</button>
+  </div>
+  <div id="form" hidden>
+    <input type="email" data-automation-id="email"><input type="password" data-automation-id="password">
+    <div style="position:relative; width:120px; height:40px">
+      <button data-automation-id="signInSubmitButton" type="submit" aria-hidden="true" tabindex="-2"
+              style="position:absolute; inset:0">Sign In</button>
+      <div data-automation-id="click_filter" role="button" aria-label="Submit" tabindex="0"
+           style="position:absolute; inset:0" onclick="hit('sign in'); signedIn()"></div>
+    </div>
+  </div>
+</div>
+<script>
+  window.pressed = [];
+  function hit(n) { window.pressed.push(n); }
+  function showForm() { document.getElementById('ways').hidden = true; document.getElementById('form').hidden = false; }
+  function signedIn() { document.getElementById('box').remove(); document.body.append('My Information'); }
+</script></body>"""
+
+
+def test_workday_sign_in_presses_only_email_way_and_its_own_sign_in_button(kr):
+    """Workday's real layout (Dec 2026): the header's Sign In and the box's own Sign In are hidden from
+    screen readers, and a see-through layer named "Submit" covers the box's button. Sign-in must press
+    "Sign in with email" and then that button, and never Apple, Google, LinkedIn or the header."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    url = "https://intel.wd1.myworkdayjobs.com/en-US/External/login"
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            pg = browser.new_page()
+            pg.route("**/*", lambda r: r.fulfill(body=WORKDAY_WAYS_IN, content_type="text/html"))
+            pg.goto(url)
+            lines = []
+            s = SignIn(cfg_with(), log=lines.append, lookup=lambda u, e: creds.login_for(u, e, kr=kr))
+            assert s(SimpleNamespace(page=pg)) == ("done", ""), lines
+            assert pg.evaluate("window.pressed") == ["email", "sign in"]
+            assert "  clicked Workday's Sign In button" in lines
+            assert not any("pressed Enter" in line for line in lines)
+            assert all("intel-pass" not in line for line in lines)
+        finally:
+            browser.close()

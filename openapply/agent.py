@@ -1249,6 +1249,10 @@ class AgentBrowser:
         return False
 
 
+# Workday's own Sign In button in its sign-in box, by its fixed id. Screen readers can't see it (a
+# see-through layer named just "Submit" covers it), so a search by name misses it. Matched by id only,
+# never by a name like "Submit", so nothing but the sign-in button can be pressed.
+WORKDAY_SIGN_IN_SUBMIT = "[data-automation-id=signInSubmitButton]:visible"
 SIGN_IN_BUTTON = re.compile(r"^\s*(sign in|log ?in|continue|next|verify|submit code)\s*$", re.I)
 # Workday's newer sign-in box offers Google, LinkedIn, Apple and email; only the email way is used.
 EMAIL_SIGN_IN = re.compile(r"^\s*(sign in|log ?in|continue) with (e-?mail|email address)\s*$", re.I)
@@ -1337,6 +1341,19 @@ class SignIn:
                 self._click(sub.nth(i))
                 return True
         return False
+
+    def _send(self, frame, box) -> None:
+        """Send a sign-in step: Workday's own Sign In button by its id first, then a button named
+        Sign In, Continue or Next, and Enter in the box only if there's no button. Logs which."""
+        own = frame.locator(WORKDAY_SIGN_IN_SUBMIT)
+        if own.count():
+            own.first.click(force=True, timeout=4000)  # clicks where the button is: its cover layer passes it on
+            self.log("  clicked Workday's Sign In button")
+        elif self._press(frame, SIGN_IN_BUTTON):
+            self.log("  clicked a Sign In button")
+        else:
+            box.press("Enter")
+            self.log("  found no Sign In button, so pressed Enter")
 
     def _wait_for_form(self, pg, frame, seconds: float = 15) -> int:
         """After pressing Sign In, wait for its form (Workday draws it slowly, sometimes in a pop-up).
@@ -1429,8 +1446,7 @@ class SignIn:
                 return "her", ""
             box.fill(login.email)
             asked = datetime.now(timezone.utc)
-            if not self._press(frame, SIGN_IN_BUTTON):
-                box.press("Enter")
+            self._send(frame, box)
             self._settle(pg)
             pw = frame.locator("input[type=password]:visible")
             if not pw.count():
@@ -1447,8 +1463,7 @@ class SignIn:
         self.tried.add(host)
         pw.first.fill(login.password)
         asked = datetime.now(timezone.utc)
-        if not self._press(frame, SIGN_IN_BUTTON):
-            pw.first.press("Enter")
+        self._send(frame, pw.first)
         self._settle(pg)
         text = self._text(pg.main_frame)
         still = pg.main_frame.locator("input[type=password]:visible").count() > 0
@@ -1460,7 +1475,7 @@ class SignIn:
         if CODE_PAGE.search(text):
             return self._code(pg, host, asked)
         if still:
-            self.log("  still on the sign-in page after pressing Sign In")
+            self.log("  still on the sign-in page after that")
             return "her", "Signing in didn't finish (there may be an \"I'm not a robot\" check)."
         self.log(f"  signed in to {host}")
         return "done", ""
