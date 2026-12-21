@@ -1763,11 +1763,25 @@ class SignIn:
         return "done", ""
 
 
+TODAYS_FACTS = ("work_authorization", "needs_sponsorship")
+
+
+def todays_answers(answers: dict, job, cfg) -> dict:
+    """A kit keeps the answers from the day it was made. Your right to work and need for sponsorship,
+    and your custom_answers, are read from today's config.yaml instead, so a change there counts on the
+    very next fill. A fact that doesn't apply to this job's country is dropped, never the kit's old one."""
+    from .tailor import fact_answers
+    fresh = fact_answers(job, cfg.profile, cfg.search)
+    out = {**answers, **{k: fresh[k] for k in TODAYS_FACTS}}
+    custom = (cfg.profile.get("facts") or {}).get("custom_answers") or {}
+    out.update({str(k): str(v) for k, v in custom.items() if v not in (None, "")})
+    return out
+
+
 def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answers: dict, log=print) -> Result:
     """Open one job's form in a new tab of the agent's browser and fill it."""
     model = AgentModel(cfg, db)
-    custom = (cfg.profile.get("facts") or {}).get("custom_answers") or {}
-    answers = {**answers, **{str(k): str(v) for k, v in custom.items() if v not in (None, "")}}  # today's, not the kit's
+    answers = todays_answers(answers, job, cfg)
     if not model.available:
         log("! No model is set up, so only fields your settings answer will be filled: " + "; ".join(model.problems))
     values = values_for(cfg.profile, answers)

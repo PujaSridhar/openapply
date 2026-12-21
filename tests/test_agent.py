@@ -922,3 +922,36 @@ def test_custom_answer_can_name_a_long_question_by_how_it_starts():
     assert steps[0].action == "choose" and steps[0].value.startswith("No, I am not")
     steps, _ = _plan([q], values={**VALUES, "Are you": "No"})  # too short to stand for a question
     assert steps[0].action == "leave"
+
+
+def test_a_fill_reads_work_authorization_from_todays_config_not_the_kit():
+    from openapply.agent import todays_answers
+    from openapply.apply import values_for
+    cfg = Config({
+        "profile": {"name": "Alex Example", "email": "alex@example.com", "location": "Bengaluru, India",
+                    "facts": {"work_authorization": {"India": "Yes, I'm an Indian citizen.",
+                                                     "United States": "Yes. I hold an H-1B visa."},
+                              "needs_sponsorship": {"India": "No", "United States": "Yes, an H-1B petition"},
+                              "custom_answers": {"School": "Rutgers - New Brunswick"}}},
+        "search": {"locations": [{"country": "India", "cities": ["Bengaluru"]},
+                                 {"country": "United States", "cities": ["San Francisco"]}]}}, None)
+    kit = {"work_authorization": "I hold an H-1B visa.", "needs_sponsorship": "Yes, an H-1B petition",
+           "why_company": "Drafted for this job."}  # what the kit saved the day it was made
+    us = Job(source="greenhouse", source_id="1", company="Acme", title="Engineer", url="u",
+             locations=["San Francisco, CA, United States"])
+    got = todays_answers(kit, us, cfg)
+    assert got["work_authorization"] == "Yes. I hold an H-1B visa."
+    assert got["needs_sponsorship"] == "Yes, an H-1B petition"
+    assert got["why_company"] == "Drafted for this job." and got["School"] == "Rutgers - New Brunswick"
+    india = Job(source="greenhouse", source_id="2", company="Acme", title="Engineer", url="u",
+                locations=["Bengaluru, India"])
+    assert todays_answers(kit, india, cfg)["needs_sponsorship"] == "No"
+    # a country your config doesn't cover: the kit's old answer isn't used either
+    nowhere = Job(source="greenhouse", source_id="3", company="Acme", title="Engineer", url="u",
+                  locations=["Tokyo, Japan"])
+    vals = values_for({}, todays_answers(kit, nowhere, cfg))
+    assert "work_authorization" not in vals and "needs_sponsorship" not in vals
+    # and the dropdown now gets its answer
+    steps, _ = _plan([{"ref": "w", "type": "combobox", "label": "Are you legally authorized to work in the US?*",
+                       "options": ["Yes", "No"]}], values=values_for({}, got))
+    assert steps[0].action == "choose" and steps[0].value == "Yes"
