@@ -272,10 +272,25 @@ PLACE_LABEL = re.compile(r"^\s*(current |your )?(location|city)\b|where (are|do)
                          re.I)
 
 
+def national_number(phone: str) -> str:
+    """The number without its +country code and spaces: "+91 70224 66911" -> "7022466911"."""
+    text = (phone or "").strip()
+    if text.startswith("+"):
+        parts = re.split(r"[\s.-]+", text[1:], maxsplit=1)
+        if len(parts) < 2:
+            return phone  # "+917022466911": where the code ends isn't knowable, so it's left as written
+        text = parts[1]
+    return re.sub(r"[^\d]", "", text) or phone
+
+
 def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, str], resume_upload: Path | None
                ) -> tuple[list[Step], list[dict]]:
     """Fill what's known without a model. Returns (steps, fields still needing the model)."""
     steps, ask = [], []
+    if any(map_label(f.get("label") or "") == "phone_country_code" for f in fields) and values.get("phone"):
+        # The country code has its own box here, so the number goes in without it ("+91 70224 66911" ->
+        # "7022466911"); Workday refuses the number otherwise.
+        values = {**values, "phone": national_number(values["phone"])}
     by_label = {label_key(k): str(v) for k, v in values.items()  # custom_answers keys are your own words
                 if v and "_" not in str(k) and str(k) not in PROFILE_KEYS}
     for f in fields:
@@ -791,8 +806,11 @@ SCAN_JS = r"""
       const w = el.closest('fieldset, [role=radiogroup], [role=group], .application-question, .field, [class*=question]');
       let q = '';
       if (w) { const l = w.querySelector('legend, .application-label, label:not(:has(input))'); if (l) q = clean(l.innerText); }
+      // Workday marks the question, not each choice, as required ("...with Intel?*", aria-required on the group)
+      const groupRequired = required || /[*✱]/.test(q) || !!(w && (w.getAttribute('aria-required') === 'true' ||
+                            w.querySelector('[aria-required=true]') || w.closest('[aria-required=true]')));
       if (!groups[name]) { groups[name] = {ref: tag(el), tag: 'input', type: 'radio', label: q || labelOf(el),
-                                           required, options: [], value: ''}; out.push(groups[name]); }
+                                           required: groupRequired, options: [], value: ''}; out.push(groups[name]); }
       const opt = {text: labelOf(el), ref: tag(el), css: css(el)};
       groups[name].options.push(opt);
       if (el.checked) groups[name].value = opt.text;
@@ -801,6 +819,16 @@ SCAN_JS = r"""
     const f = {ref: tag(el), css: css(el), tag: el.tagName.toLowerCase(), type, label: labelOf(el), required,
                key: clean(el.id || el.name || el.getAttribute('data-automation-id') || '').slice(0, 60),
                value: (type === 'file' || type === 'password') ? '' : (el.value || '')};
+    if (el.getAttribute('data-uxi-widget-type') === 'selectinput') {
+      // Workday's search-and-pick box: the box stays empty and what's chosen shows beside it
+      // ("1 item selected, India (+91)"), so read the choice from there.
+      f.type = 'combobox';
+      const by = (el.getAttribute('aria-describedby') || '').split(' ').map(i => (document.getElementById(i) || {}).innerText || '').join(' ');
+      const pill = el.closest('[data-automation-id=multiSelectContainer]');
+      const chosen = pill && pill.querySelector('[data-automation-id=selectedItem]');
+      const m = /\bitems? selected,?\s*(.+)/i.exec(by);
+      f.value = clean(chosen ? chosen.innerText : (m ? m[1] : ''));
+    }
     if (type === 'select') { f.options = Array.from(el.options).map(o => clean(o.text));
                              f.value = el.selectedIndex > 0 ? clean(el.options[el.selectedIndex].text) : ''; }
     if (type === 'checkbox') f.value = el.checked ? 'on' : '';
@@ -1251,15 +1279,25 @@ def count_fields(page) -> int:
     return n
 
 
-def wait_for_fields(page, seconds: float, at_least: int = 2) -> bool:
-    """Wait until the page (or one of its frames) shows a form. Single-page apps render late."""
+def wait_for_fields(page, seconds: float, at_least: int = 2, steady_for: int = 3, steady_max: float = 8) -> bool:
+    """Wait until the page (or one of its frames) shows a form, then until it has finished drawing it:
+    the same number of boxes `steady_for` checks in a row (Workday draws a page in parts, and a scan
+    of half a page missed required boxes, so the page wouldn't move on). Single-page apps render late."""
     end = time.monotonic() + seconds
     while True:
-        if count_fields(page) >= at_least:
-            return True
+        n = count_fields(page)
+        if n >= at_least:
+            break
         if time.monotonic() >= end:
             return False
         page.wait_for_timeout(700)
+    stop, same = time.monotonic() + steady_max, 1
+    while same < steady_for and time.monotonic() < stop:
+        page.wait_for_timeout(700)
+        m = count_fields(page)
+        same = same + 1 if m == n else 1
+        n = m
+    return True
 
 
 def _squash(text: str) -> str:

@@ -908,7 +908,7 @@ def test_phone_code_extension_and_device_type_never_get_the_phone_number():
                          "options": ["India (+91)", "Indonesia (+62)"]},
                         {"ref": "t", "type": "text", "label": "Country/Region Phone Code*"}], values=vals)
     by = {s.ref: s for s in steps}
-    assert by["n"].value == "+91 70224 66911"
+    assert by["n"].value == "7022466911"  # the code has its own box on this form
     assert "x" not in by and "x" not in [f["ref"] for f in ask]  # an optional extension stays empty
     assert by["c"].action == "choose" and by["c"].value == "India (+91)"
     assert by["t"].action == "leave"
@@ -955,3 +955,66 @@ def test_a_fill_reads_work_authorization_from_todays_config_not_the_kit():
     steps, _ = _plan([{"ref": "w", "type": "combobox", "label": "Are you legally authorized to work in the US?*",
                        "options": ["Yes", "No"]}], values=values_for({}, got))
     assert steps[0].action == "choose" and steps[0].value == "Yes"
+
+
+# ---- Workday's page 1 (Intel, Dec 2026) -----------------------------------------------------------
+
+def test_phone_number_goes_without_its_code_when_the_code_has_its_own_box():
+    from openapply.agent import national_number
+    assert national_number("+91 70224 66911") == "7022466911"
+    assert national_number("+1 415-555-0100") == "4155550100"
+    assert national_number("+917022466911") == "+917022466911"  # no telling where the code ends
+    vals = {**VALUES, "phone": "+91 70224 66911"}
+    steps, _ = _plan([{"ref": "c", "type": "combobox", "label": "Country/Region Phone Code*", "value": "India (+91)"},
+                      {"ref": "n", "type": "text", "label": "Phone Number*"}], values=vals)
+    assert {s.ref: s.value for s in steps} == {"n": "7022466911"}
+    steps, _ = _plan([{"ref": "n", "type": "tel", "label": "Phone"}], values=vals)  # one box: the whole number
+    assert steps[0].value == "+91 70224 66911"
+
+
+def test_wait_for_fields_waits_until_the_page_stops_drawing():
+    from openapply.agent import wait_for_fields
+
+    class Pg:
+        frames = []
+        def __init__(self): self.t = 0
+        def wait_for_timeout(self, ms): self.t += 1
+
+    counts = iter([2, 4, 7, 7, 7, 7, 7])
+    import openapply.agent as a
+    real = a.count_fields
+    a.count_fields = lambda page: next(counts)
+    try:
+        pg = Pg()
+        assert wait_for_fields(pg, 8) is True
+        assert pg.t == 4  # 2 -> 4 -> 7 -> 7 -> 7: three checks in a row the same
+    finally:
+        a.count_fields = real
+
+
+def test_workday_boxes_scan_as_they_really_are():
+    """Workday's search-and-pick box shows its choice beside an empty box, and a question group carries
+    its * on the question; both were misread, so page 1 never moved on."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    from openapply.agent import BrowserPage
+    html = """
+    <div data-automation-id="formField-countryPhoneCode"><label for="phoneNumber--countryPhoneCode">Country/Region Phone Code*</label>
+      <div data-automation-id="multiSelectContainer"><div id="d1">1 item selected, India (+91)</div>
+        <input id="phoneNumber--countryPhoneCode" data-uxi-widget-type="selectinput" aria-describedby="d1" aria-required="true"></div></div>
+    <fieldset aria-required="true"><legend>Are you currently or have you previously been employed by Intel?</legend>
+      <label><input type="radio" name="prev" value="true">Yes</label><label><input type="radio" name="prev" value="false">No</label></fieldset>"""
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            pg = browser.new_page()
+            pg.set_content(html)
+            fields = {f["label"]: f for f in BrowserPage(pg).scan()["fields"]}
+            code = fields["Country/Region Phone Code*"]
+            assert code["type"] == "combobox" and code["value"] == "India (+91)"
+            prev = fields["Are you currently or have you previously been employed by Intel?"]
+            assert prev["type"] == "radio" and prev["required"] is True
+        finally:
+            browser.close()
