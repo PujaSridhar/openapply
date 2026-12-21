@@ -31,6 +31,16 @@ SIGN_IN_HOSTS = {
     "eightfold": ("eightfold.ai", "careers.microsoft.com", "careers.qualcomm.com"),
     "amazon": ("amazon.jobs",),
 }
+# Hosts allowed by their exact name only, never their subdomains or the domain around them. Amazon's job
+# sign-in hands the password step to its own identity service (amazon.com is Amazon Technologies, Inc.'s);
+# all of amazon.com is not allowed, only this host. Added with her yes on 2026-12-21.
+EXACT_SIGN_IN_HOSTS = {
+    "amazon": ("atozpublic.idprism-auth.amazon.com",),
+}
+# A sign-in that starts on the first host may go on to the second for its password step.
+SIGN_IN_HANDOFFS = {
+    ("passport.amazon.jobs", "atozpublic.idprism-auth.amazon.com"),
+}
 SITE_NAME = re.compile(r"^(default|[a-z0-9-]+|[a-z0-9.-]+\.[a-z]{2,})$")
 
 
@@ -64,6 +74,9 @@ def _matches(host: str, domain: str) -> bool:
 def site_for_host(host: str, extra_hosts=()) -> str | None:
     """Which application site a host belongs to, or None if the agent may not sign in there."""
     host = (host or "").lower()
+    for name, hosts in EXACT_SIGN_IN_HOSTS.items():
+        if host in hosts:
+            return name
     for name, domains in SIGN_IN_HOSTS.items():
         if any(_matches(host, d) for d in domains):
             return name
@@ -72,6 +85,13 @@ def site_for_host(host: str, extra_hosts=()) -> str | None:
         if d and "." in d and _matches(host, d):
             return d
     return None
+
+
+def same_sign_in(start: str, now: str) -> bool:
+    """May a sign-in that started on `start` carry on (type the email or password) on `now`? Only on the
+    same host, or on a hand-off listed in SIGN_IN_HANDOFFS."""
+    start, now = (start or "").lower(), (now or "").lower()
+    return bool(now) and (now == start or (start, now) in SIGN_IN_HANDOFFS)
 
 
 def check_site(site: str) -> str:

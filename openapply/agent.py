@@ -1745,11 +1745,15 @@ class SignIn:
                 self.log("  no password box showed after the email step")
                 return "her", ""
             box = self._email_box(frame)
-        if box is not None and (box.input_value() or "").strip().lower() != login.email.lower():
-            box.fill(login.email)
-        if host_of(pg.url) != host:  # the page moved somewhere else: don't type
+        from .creds import same_sign_in
+        now = host_of(pg.url)
+        if not same_sign_in(host, now):  # the page moved somewhere else: type nothing more
             self.log("  the page moved to another site, so I didn't type the password")
             return "her", ""
+        if now != host:
+            self.log(f"  the sign-in moved on to {now} for the password (an allowed hand-off from {host})")
+        if box is not None and (box.input_value() or "").strip().lower() != login.email.lower():
+            box.fill(login.email)
         self.tried.add(host)
         pw.first.fill(login.password)
         asked = datetime.now(timezone.utc)
@@ -1779,7 +1783,8 @@ class SignIn:
         found = wait_for_code(self.mail, pg.url, asked, self.extra)
         if found.kind == "none":
             return "her", f"The site sent a code, but {found.why}; enter it here."
-        if host_of(pg.url) != host:
+        from .creds import same_sign_in
+        if not same_sign_in(host, host_of(pg.url)):
             return "her", ""
         if found.kind == "link":
             pg.goto(found.value, wait_until="domcontentloaded")

@@ -275,3 +275,63 @@ def test_workday_sign_in_presses_only_email_way_and_its_own_sign_in_button(kr):
             assert all("intel-pass" not in line for line in lines)
         finally:
             browser.close()
+
+
+AMAZON_ID = "atozpublic.idprism-auth.amazon.com"
+
+
+def test_amazon_password_step_is_allowed_on_exactly_one_amazon_host(kr):
+    assert creds.site_for_host(AMAZON_ID) == "amazon"
+    assert creds.site_for_host("passport.amazon.jobs") == "amazon"
+    for other in ("amazon.com", "www.amazon.com", "idprism-auth.amazon.com", "evil." + AMAZON_ID,
+                  AMAZON_ID + ".evil.com", "atozpublic.idprism-auth.amazon.co", "sellercentral.amazon.com"):
+        assert creds.site_for_host(other) is None, other
+    assert creds.login_for(f"https://{AMAZON_ID}/", kr=kr).password == PW  # her default login
+
+
+def test_a_sign_in_may_move_only_along_a_listed_hand_off():
+    assert creds.same_sign_in("passport.amazon.jobs", AMAZON_ID)
+    assert creds.same_sign_in("intel.wd1.myworkdayjobs.com", "intel.wd1.myworkdayjobs.com")
+    assert not creds.same_sign_in(AMAZON_ID, "passport.amazon.jobs")  # one way only
+    assert not creds.same_sign_in("passport.amazon.jobs", "www.amazon.com")
+    assert not creds.same_sign_in("boards.greenhouse.io", AMAZON_ID)
+    assert not creds.same_sign_in("passport.amazon.jobs", "")
+
+
+def test_amazon_sign_in_types_the_password_after_the_hand_off_and_nowhere_else(kr):
+    """A real browser: the email on passport.amazon.jobs, the password on Amazon's identity host; a page
+    that moves anywhere else gets neither the password nor the email again."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    email_page = """<form onsubmit="event.preventDefault(); location.href='%s'">
+      <input type=email name=email><button type=submit>Continue</button></form>"""
+    pw_page = """<input type=email name=email><input type=password id=pw><button onclick="document.body.innerHTML='Welcome'">Sign in</button>
+      <script>window.got = () => [document.querySelector('[name=email]') && document.querySelector('[name=email]').value,
+                                   document.getElementById('pw') && document.getElementById('pw').value]</script>"""
+    for target, ok in ((f"https://{AMAZON_ID}/", True), ("https://www.amazon.com/ap/signin", False)):
+        with sync_api.sync_playwright() as p:
+            try:
+                browser = p.chromium.launch()
+            except Exception as e:
+                pytest.skip(f"no browser: {e}")
+            try:
+                pg = browser.new_page()
+                typed = {}
+
+                def serve(route, request=None, *, to=target):  # Playwright passes the request second
+                    body = email_page % to if "passport.amazon.jobs" in route.request.url else pw_page
+                    route.fulfill(body=body, content_type="text/html")
+                pg.route("**/*", serve)
+                pg.goto("https://passport.amazon.jobs/")
+                lines = []
+                s = SignIn(cfg_with(), log=lines.append, lookup=lambda u, e: creds.login_for(u, e, kr=kr))
+                result = s(SimpleNamespace(page=pg))
+                if ok:
+                    assert result == ("done", ""), lines
+                    assert any("allowed hand-off" in line for line in lines)
+                else:
+                    email, password = pg.evaluate("window.got()")
+                    assert result[0] == "her" and password == "" and email == ""
+                    assert any("moved to another site" in line for line in lines)
+                assert all(PW not in line for line in lines)
+            finally:
+                browser.close()
