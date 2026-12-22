@@ -21,7 +21,9 @@ Hard limits, enforced here in code rather than left to the model:
   application site's own top-level sign-in page, once per site; never presses
   Create Account; human checks and phone/app codes stop for you. Sign-in codes come
   from your inbox only under the checks in mailcode.py;
-- never ticks or unticks a checkbox (terms, consent, declarations, opt-ins);
+- never ticks or unticks a checkbox (terms, consent, declarations, opt-ins). The one
+  exception: a job's own "I currently work here" / "Current role" box, ticked only
+  when your resume's latest job says Present;
 - never answers demographic / EEO / disability / veteran / age / criminal-history
   questions, signatures, IDs or dates of birth: those fields are never even sent
   to the model;
@@ -249,6 +251,8 @@ def resume_dates(text: str) -> dict[str, str]:
     out = {"start_date_month": m.group(1).title(), "start_date_year": m.group(2)}
     if m.group(4):
         out.update(end_date_month=m.group(4).title(), end_date_year=m.group(5))
+    else:
+        out["current_job"] = "yes"  # "– Present": the job's Current role box may be ticked
     # The same heading names the job, and the line under it the employer ("Meetstream.ai | *Bengaluru*").
     line_start = text.rfind("\n", 0, m.start()) + 1
     title = re.sub(r"^#+\s*|[*_]", "", text[line_start:m.start()]).strip()
@@ -259,6 +263,9 @@ def resume_dates(text: str) -> dict[str, str]:
     if company:
         out["current_company"] = company
     return out
+# The only box the agent ticks: the job's own "currently work here" box, never terms or consent.
+CURRENT_ROLE = re.compile(r"^\s*(i currently work here|i am currently working here|current(ly)? (role|job|position|employer)"
+                          r"|this is my current (role|job|position))\s*[*✱]?\s*$", re.I)
 PROFILE_KEYS = ("name", "email", "phone", "linkedin", "github", "website", "country")
 CITY_ONLY = re.compile(r"^\s*(current )?city\s*[*✱]?\s*$", re.I)
 
@@ -305,10 +312,21 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
         values = {**values, "phone": national_number(values["phone"])}
     by_label = {label_key(k): str(v) for k, v in values.items()  # custom_answers keys are your own words
                 if v and "_" not in str(k) and str(k) not in PROFILE_KEYS}
+    current = values.get("current_job") == "yes" and any(
+        (f.get("type") or "").lower() == "checkbox" and CURRENT_ROLE.match(f.get("label") or "") for f in fields)
     for f in fields:
         ftype = (f.get("type") or "text").lower()
         label = f.get("label") or ""
         st = Step(ref=f["ref"], label=label, action="leave", required=bool(f.get("required")), ftype=ftype)
+        if current and ftype == "checkbox" and CURRENT_ROLE.match(label):
+            if not f.get("value"):  # already ticked: leave it alone
+                st.action, st.value, st.source = "tick", "on", "resume"
+                steps.append(st)
+            continue
+        wd_end = WORKDAY_DATE.search(f.get("key") or "")
+        if current and (map_label(label) in ("end_date_month", "end_date_year")
+                        or (wd_end and wd_end.group(1).lower() == "end")):
+            continue  # a current job has no end date: these boxes go away once its box is ticked
         reason = leave_reason(f)
         if reason:
             if ftype not in SKIP_TYPES:
@@ -695,6 +713,8 @@ def _drive(page, job, res: Result, *, values: dict, facts: dict, resume, resume_
                 page.last_error = ""
             if st.action == "upload":
                 ok = page.upload(st.ref, Path(st.value))
+            elif st.action == "tick":
+                ok = page.tick(st.ref)
             elif st.action == "choose":
                 opts = (by_ref.get(st.ref) or {}).get("options") or []
                 option_ref = next((o.get("ref") for o in opts if isinstance(o, dict) and o.get("text") == st.value), None)
@@ -1213,6 +1233,19 @@ class BrowserPage:
             return False
         except Exception as e:
             self._failed("choose", e)
+            return False
+
+    def tick(self, ref) -> bool:
+        """Ticks one box. Only plan_known's Current role box ever reaches here."""
+        try:
+            loc = self._loc(ref).first
+            try:
+                loc.check()
+            except Exception:  # a styled box drawn over the real one
+                loc.check(force=True)
+            return True
+        except Exception as e:
+            self._failed("tick", e)
             return False
 
     def mark(self, ref, state) -> None:

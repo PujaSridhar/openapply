@@ -852,7 +852,7 @@ def test_job_dates_come_from_the_resume_and_never_the_model():
             "### AI Engineer | December 2026 – Present\nMeetstream.ai\n### Data Scientist | March 2026 – November 2026\n")
     dates = resume_dates(text)
     assert dates == {"start_date_month": "December", "start_date_year": "2026",  # not the degree's dates
-                     "current_title": "AI Engineer", "current_company": "Meetstream.ai"}
+                     "current_title": "AI Engineer", "current_company": "Meetstream.ai", "current_job": "yes"}
     months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
               "November", "December"]
     fields = [{"ref": "sm", "type": "combobox", "label": "Start date month*", "options": months},
@@ -1072,3 +1072,60 @@ def test_workday_job_title_and_company_come_from_the_resume_without_the_model():
                         {"ref": "c", "type": "text", "label": "Company*", "required": True}], values=vals)
     assert not ask
     assert {s.ref: s.value for s in steps} == {"t": "AI Engineer", "c": "Meetstream.ai"}
+
+
+def test_current_role_box_is_ticked_only_when_the_resume_says_present():
+    """The one box the agent ticks: the job's own "I currently work here" box, when the resume's latest
+    job runs to Present. Then the end-date boxes are not left as blanks (they go away once it's ticked).
+    Terms and consent boxes stay yours, and a box already ticked is never touched."""
+    from openapply.agent import resume_dates
+    now = resume_dates("## Work Experience\n### AI Engineer | December 2026 – Present\nMeetstream.ai\n")
+    past = resume_dates("## Work Experience\n### Analyst | March 2025 – May 2026\nAcme\n")
+    assert now["current_job"] == "yes" and "current_job" not in past
+    fields = [{"ref": "cw", "type": "checkbox", "label": "I currently work here", "key": "currentlyWorkHere"},
+              {"ref": "em", "type": "text", "label": "Month", "required": True,
+               "key": "workExperience-17--endDate-dateSectionMonth-input"},
+              {"ref": "ey", "type": "text", "label": "Year", "required": True,
+               "key": "workExperience-17--endDate-dateSectionYear-input"},
+              {"ref": "tc", "type": "checkbox", "label": "I agree to the terms and conditions", "required": True},
+              {"ref": "cr", "type": "checkbox", "label": "Current role"}]
+    steps, ask = _plan(fields, values={**VALUES, **now})
+    by = {s.ref: s for s in steps}
+    assert not ask
+    assert by["cw"].action == by["cr"].action == "tick" and by["cw"].source == "resume"
+    assert "em" not in by and "ey" not in by  # not blanks: the tick hides them
+    assert by["tc"].action == "leave" and "yours to tick" in by["tc"].reason
+
+    steps, _ = _plan(fields, values={**VALUES, **past})  # the job ended: nothing ticked, end dates typed
+    by = {s.ref: s for s in steps}
+    assert by["cw"].action == "leave" and (by["em"].value, by["ey"].value) == ("5", "2026")
+
+    ticked = [{**fields[0], "value": "on"}, fields[1]]
+    steps, _ = _plan(ticked, values={**VALUES, **now})
+    assert steps == []  # already ticked: left as it is, and the end date isn't asked for
+
+    steps, _ = _plan(fields[1:3], values={**VALUES, **now})  # no Current role box on the page: still hers
+    assert all(s.action == "leave" and "I currently work here" in s.reason for s in steps)
+
+
+def test_browser_ticks_the_current_role_box():
+    sync_api = pytest.importorskip("playwright.sync_api")
+    from openapply.agent import BrowserPage
+    html = """<label><input type=checkbox id=cw data-automation-id=currentlyWorkHere> I currently work here</label>
+              <label><input type=checkbox id=tc> I agree to the terms</label>"""
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            pg = browser.new_page()
+            pg.set_content(html)
+            page = BrowserPage(pg)
+            box = next(f for f in page.scan()["fields"] if "currently" in f["label"])
+            assert box["type"] == "checkbox" and not box.get("value")
+            assert page.tick(box["ref"])
+            assert pg.is_checked("#cw") and not pg.is_checked("#tc")
+            assert next(f for f in page.scan()["fields"] if "currently" in f["label"])["value"] == "on"
+        finally:
+            browser.close()
