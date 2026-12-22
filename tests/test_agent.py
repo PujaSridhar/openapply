@@ -851,7 +851,8 @@ def test_job_dates_come_from_the_resume_and_never_the_model():
     text = ("## Education\n### Master of Science | January 2024 – January 2026\n\n## Work Experience\n"
             "### AI Engineer | December 2026 – Present\nMeetstream.ai\n### Data Scientist | March 2026 – November 2026\n")
     dates = resume_dates(text)
-    assert dates == {"start_date_month": "December", "start_date_year": "2026"}  # not the degree's dates
+    assert dates == {"start_date_month": "December", "start_date_year": "2026",  # not the degree's dates
+                     "current_title": "AI Engineer", "current_company": "Meetstream.ai"}
     months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
               "November", "December"]
     fields = [{"ref": "sm", "type": "combobox", "label": "Start date month*", "options": months},
@@ -864,7 +865,8 @@ def test_job_dates_come_from_the_resume_and_never_the_model():
     assert (by["sm"].value, by["sy"].value) == ("December", "2026")
     assert by["em"].action == by["ey"].action == "leave" and "Current role" in by["em"].reason
     assert resume_dates("## Experience\n### Analyst | March 2025 – May 2026") == {
-        "start_date_month": "March", "start_date_year": "2025", "end_date_month": "May", "end_date_year": "2026"}
+        "start_date_month": "March", "start_date_year": "2025", "end_date_month": "May", "end_date_year": "2026",
+        "current_title": "Analyst"}  # no employer line under it: none made up
     assert resume_dates("### Master of Science | January 2024 – January 2026") == {}  # no jobs section: nothing
     got = check_answers({"em": "January"}, fields[2:3], load_resume(FX / "resume.md"))
     assert got[0].action == "leave"
@@ -1018,3 +1020,55 @@ def test_workday_boxes_scan_as_they_really_are():
             assert prev["type"] == "radio" and prev["required"] is True
         finally:
             browser.close()
+
+
+def test_workday_experience_page_dates_and_resume_box(tmp_path):
+    """Intel's page 2: boxes labelled only "Month" / "Year" (the id says which date) and an upload box
+    labelled "Upload a file" under a Resume/CV heading. The model had typed "Present" into the end year."""
+    pdf = tmp_path / "resume.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    vals = {**VALUES, "start_date_month": "December", "start_date_year": "2026"}
+    fields = [{"ref": "sm", "type": "text", "label": "Month", "key": "workExperience-17--startDate-dateSectionMonth-input"},
+              {"ref": "sy", "type": "text", "label": "Year", "key": "workExperience-17--startDate-dateSectionYear-input"},
+              {"ref": "em", "type": "text", "label": "Month", "required": True,
+               "key": "workExperience-17--endDate-dateSectionMonth-input"},
+              {"ref": "ey", "type": "text", "label": "Year", "key": "workExperience-17--endDate-dateSectionYear-input"},
+              {"ref": "up", "type": "file", "label": "Upload a file (5MB max)*", "required": True,
+               "key": "file-upload-input-ref", "section": "Resume/CV"},
+              {"ref": "tr", "type": "file", "label": "Upload a file (5MB max)", "key": "file-upload-input-ref",
+               "section": "Transcripts"}]
+    steps, ask = _plan(fields, values=vals, upload=pdf)
+    by = {s.ref: s for s in steps}
+    assert not ask  # none of these go to the model
+    assert (by["sm"].value, by["sy"].value) == ("12", "2026")
+    assert by["em"].action == by["ey"].action == "leave" and "I currently work here" in by["em"].reason
+    assert by["up"].action == "upload" and by["tr"].action == "leave"
+
+
+def test_scan_reads_the_section_an_upload_box_sits_in():
+    sync_api = pytest.importorskip("playwright.sync_api")
+    from openapply.agent import BrowserPage
+    html = """<div role=group><h3>Resume/CV</h3><label for=u>Upload a file (5MB max)*</label>
+              <input type=file id=u data-automation-id=file-upload-input-ref></div>"""
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            pg = browser.new_page()
+            pg.set_content(html)
+            f = BrowserPage(pg).scan()["fields"][0]
+            assert f["type"] == "file" and f["section"] == "Resume/CV"
+        finally:
+            browser.close()
+
+
+def test_workday_job_title_and_company_come_from_the_resume_without_the_model():
+    from openapply.agent import resume_dates
+    text = "## Work Experience\n\n### AI Engineer | December 2026 – Present\nMeetstream.ai | *Bengaluru, India*\n- Built x\n"
+    vals = {**VALUES, **resume_dates(text)}
+    steps, ask = _plan([{"ref": "t", "type": "text", "label": "Job Title*", "required": True},
+                        {"ref": "c", "type": "text", "label": "Company*", "required": True}], values=vals)
+    assert not ask
+    assert {s.ref: s.value for s in steps} == {"t": "AI Engineer", "c": "Meetstream.ai"}

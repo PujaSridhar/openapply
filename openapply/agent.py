@@ -231,6 +231,9 @@ ONLY_YOU_KNOW = re.compile(
     r"\bspouse\b|referred (to|by|for)|conflict of interest|non-?compete|non-?solicit|security clearance|"
     r"background check|drug (test|screen)|in-?person|on-?site|in (the|our|one of our) offices?|\bcommute\b|"
     r"\d+\s*%\s*of the time|days? a week", re.I)
+WORKDAY_DATE = re.compile(r"(start|end)Date-dateSection(Month|Year)", re.I)
+MONTH_NUMBER = {m: str(i) for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
 JOB_DATES = ("start_date_month", "start_date_year", "end_date_month", "end_date_year")
 ROLE_DATES = re.compile(r"\|\s*([A-Z][a-z]+)\.?\s+(\d{4})\s*[–—-]+\s*(present|current|now|([A-Z][a-z]+)\.?\s+(\d{4}))",
                         re.I)
@@ -246,6 +249,15 @@ def resume_dates(text: str) -> dict[str, str]:
     out = {"start_date_month": m.group(1).title(), "start_date_year": m.group(2)}
     if m.group(4):
         out.update(end_date_month=m.group(4).title(), end_date_year=m.group(5))
+    # The same heading names the job, and the line under it the employer ("Meetstream.ai | *Bengaluru*").
+    line_start = text.rfind("\n", 0, m.start()) + 1
+    title = re.sub(r"^#+\s*|[*_]", "", text[line_start:m.start()]).strip()
+    rest = [ln for ln in text[m.end():].splitlines()[1:4] if ln.strip()]
+    company = re.sub(r"[*_]", "", rest[0].split("|")[0]).strip() if rest and not rest[0].lstrip().startswith(("-", "#")) else ""
+    if title:
+        out["current_title"] = title
+    if company:
+        out["current_company"] = company
     return out
 PROFILE_KEYS = ("name", "email", "phone", "linkedin", "github", "website", "country")
 CITY_ONLY = re.compile(r"^\s*(current )?city\s*[*✱]?\s*$", re.I)
@@ -304,7 +316,7 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
                 steps.append(st)
             continue
         if ftype == "file":
-            named = f"{label} {f.get('key') or ''}"  # Greenhouse labels both boxes "Attach"; ids say resume / cover_letter
+            named = f"{label} {f.get('key') or ''} {f.get('section') or ''}"  # "Attach" + id resume; Workday's Resume/CV section
             if re.search(r"resume|\bcv\b|curriculum", named, re.I) and not re.search(r"cover", named, re.I):
                 if resume_upload and resume_upload.exists():
                     st.action, st.value, st.source = "upload", str(resume_upload), "resume"
@@ -317,7 +329,12 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
         if _filled_already(f):
             continue
         key = map_label(label, "text" if ftype in CHOICE_TYPES else ftype)
+        wd = WORKDAY_DATE.search(f.get("key") or "")
+        if wd:  # labelled only "Month" / "Year"; the id says which date
+            key = f"{wd.group(1).lower()}_date_{wd.group(2).lower()}"
         value = values.get(key) if key else None
+        if value and wd and key.endswith("month"):
+            value = MONTH_NUMBER.get(value.lower()[:3], value)  # Workday's month box takes a number
         if value is None:  # your custom_answers, by the question's own words (or how it starts)
             lk = label_key(label)
             value = by_label.get(lk) or next((v for k, v in by_label.items() if len(k) >= 20 and lk.startswith(k)), None)
@@ -355,7 +372,7 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
         if not st.required and OPTIONAL_BLANK.search(label):
             continue  # an optional nickname-style field: blank is the right answer, not a gap
         if key in JOB_DATES:
-            st.reason = ("your current job has no end date: tick its Current role box yourself"
+            st.reason = ("your current job has no end date: tick its Current role (or I currently work here) box yourself"
                          if key.startswith("end") else "your resume's first job heading has no dates")
             steps.append(st)
             continue
@@ -819,6 +836,11 @@ SCAN_JS = r"""
     const f = {ref: tag(el), css: css(el), tag: el.tagName.toLowerCase(), type, label: labelOf(el), required,
                key: clean(el.id || el.name || el.getAttribute('data-automation-id') || '').slice(0, 60),
                value: (type === 'file' || type === 'password') ? '' : (el.value || '')};
+    if (type === 'file') {  // Workday's upload box says only "Upload a file"; its section says "Resume/CV"
+      const sec = el.closest('[role=group], section, fieldset');
+      const h = sec && sec.querySelector('h2, h3, h4, legend');
+      f.section = h ? clean(h.innerText).slice(0, 60) : '';
+    }
     if (el.getAttribute('data-uxi-widget-type') === 'selectinput') {
       // Workday's search-and-pick box: the box stays empty and what's chosen shows beside it
       // ("1 item selected, India (+91)"), so read the choice from there.
