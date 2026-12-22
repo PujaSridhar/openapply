@@ -335,3 +335,42 @@ def test_amazon_sign_in_types_the_password_after_the_hand_off_and_nowhere_else(k
                 assert all(PW not in line for line in lines)
             finally:
                 browser.close()
+
+
+def test_a_site_that_refuses_the_saved_password_gets_one_try_per_run(kr):
+    """Amazon refused the saved login on all 5 queued jobs: 5 tries, enough to lock an account. Now the
+    first refusal is remembered for the rest of the run, by the host the sign-in starts on."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    page = """<input type=email name=email><input type=password id=pw>
+      <button onclick="window.tries = (window.tries || 0) + 1; localStorage.tries = (+localStorage.tries || 0) + 1;
+                       document.getElementById('msg').innerText = 'Incorrect password'">Sign in</button><p id=msg></p>"""
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            ctx = browser.new_context()
+            ctx.route("**/*", lambda route, request=None: route.fulfill(body=page, content_type="text/html"))
+            rejected, lines = set(), []
+            results = []
+            for job in range(3):  # three queued jobs on the same site, one run
+                pg = ctx.new_page()
+                pg.goto("https://passport.amazon.jobs/")
+                s = SignIn(cfg_with(), log=lines.append, lookup=lambda u, e: creds.login_for(u, e, kr=kr),
+                           rejected=rejected)
+                results.append(s(SimpleNamespace(page=pg)))
+                tries = int(pg.evaluate("+localStorage.tries || 0"))
+            assert tries == 1  # one press of Sign In with the password, for all three jobs
+            assert rejected == {"passport.amazon.jobs"}
+            assert results[0] == ("her", "Your saved password didn't work on passport.amazon.jobs.")
+            assert all(r[0] == "her" and "earlier in this run" in r[1] for r in results[1:])
+            assert all(PW not in line for line in lines)
+            # another site still gets its own try
+            pg = ctx.new_page()
+            pg.goto("https://intel.wd1.myworkdayjobs.com/login")
+            SignIn(cfg_with(), log=lines.append, lookup=lambda u, e: creds.login_for(u, e, kr=kr),
+                   rejected=rejected)(SimpleNamespace(page=pg))
+            assert int(pg.evaluate("+localStorage.tries || 0")) == 1
+        finally:
+            browser.close()

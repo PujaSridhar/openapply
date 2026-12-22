@@ -132,7 +132,7 @@ def try_one(browser, cfg, db, job, *, use_model: bool = False, sign_in: bool = F
         if sign_in:
             lines: list[str] = []
             row["sign_in_log"] = lines
-            real = SignIn(cfg, log=lines.append)
+            real = SignIn(cfg, log=lines.append, rejected=getattr(browser, "rejected", None))  # one try per site per run
 
             def sign_and_stop(dry):
                 outcome, why = real(dry.page)  # the real page: signing in presses the site's own buttons

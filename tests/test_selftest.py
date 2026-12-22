@@ -125,7 +125,7 @@ def test_sign_in_check_stops_right_after_signing_in(setup, monkeypatch):
     seen = []
 
     class FakeSignIn:
-        def __init__(self, cfg, log=print):
+        def __init__(self, cfg, log=print, **kw):  # rejected=: the run's one-try-per-site memory
             self.log = log
 
         def __call__(self, bp):

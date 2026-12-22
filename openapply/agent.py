@@ -1470,6 +1470,7 @@ class AgentBrowser:
         self.next_path = cfg.data_dir / NEXT_JOB
         self.log = log
         self.p = self.ctx = None
+        self.rejected: set[str] = set()  # sign-in hosts that refused the saved password during this run
 
     def __enter__(self):
         try:
@@ -1569,8 +1570,11 @@ class SignIn:
     the Create Account press stay yours). Human checks, two-step codes from an app or a text, and
     anything unexpected come back to you. The password is never logged or shown."""
 
-    def __init__(self, cfg, log=print, lookup=None):
+    def __init__(self, cfg, log=print, lookup=None, rejected: set[str] | None = None):
         opts = cfg.agent.get("sign_in") or {}
+        # Shared by every job in one run: a site that refused the saved password once isn't tried again
+        # until the next run, so a wrong login costs one try, not one per job (and can't lock the account).
+        self.rejected = rejected if rejected is not None else set()
         self.on = opts.get("use_saved_login", True) is not False
         self.create = bool(opts.get("create_accounts"))
         self.extra = list(opts.get("extra_hosts") or [])
@@ -1692,6 +1696,10 @@ class SignIn:
                                                         if site_for_host(host, self.extra) else
                                                         " (not an application site I sign in to)"))
             return "her", ""
+        if host in self.rejected:
+            self.log(f"  {host} refused your saved password earlier in this run, so I didn't try it again")
+            return "her", (f"Your saved password didn't work on {host} earlier in this run, so I didn't try it "
+                           "again. Sign in yourself, or save the right one with: openapply creds set")
         self.log(f"  signing in to {host} with your saved login")
         frame = pg.main_frame  # the site's own top page only
         pw = frame.locator("input[type=password]:visible")
@@ -1762,6 +1770,7 @@ class SignIn:
         text = self._text(pg.main_frame)
         still = pg.main_frame.locator("input[type=password]:visible").count() > 0
         if still and BAD_LOGIN.search(text):
+            self.rejected.add(host)
             self.log(f"  {host} didn't accept the saved login")
             return "her", f"Your saved password didn't work on {host}."
         if TWO_FACTOR.search(text):
@@ -1843,7 +1852,7 @@ def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answer
                      years=float(cfg.profile.get("years_experience") or 0),
                      location=cfg.profile.get("location", ""), extra_skills=cfg.search.get("extra_skills"),
                      max_pages=int(cfg.agent.get("max_pages") or 12), log=log, wants_next=browser.wants_next,
-                     signer=SignIn(cfg, log), move_on=browser.queue_waiting)
+                     signer=SignIn(cfg, log, rejected=browser.rejected), move_on=browser.queue_waiting)
 
 
 def write_log(result: Result, out_dir: Path) -> Path:
