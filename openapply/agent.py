@@ -230,6 +230,8 @@ ONLY_YOU_KNOW = re.compile(
     r"\b(previously|ever|before|formerly)\b.{0,40}\b(employ|work|interview|appl|contract|intern)|"
     r"\b(employ|work|interview|appl)\w*\b.{0,30}\b(here|with us|at \w+)\b.{0,20}\b(before|previously)\b|"
     r"former employee|government official|public official|politically exposed|relative|family member|related to|"
+    r"government employee|department of defense|\bdod\b|\bmilitary\b|export control|\bcitizen|permanent resident|"
+    r"intellectual property|"
     r"\bspouse\b|referred (to|by|for)|conflict of interest|non-?compete|non-?solicit|security clearance|"
     r"background check|drug (test|screen)|in-?person|on-?site|in (the|our|one of our) offices?|\bcommute\b|"
     r"\d+\s*%\s*of the time|days? a week", re.I)
@@ -266,6 +268,8 @@ def resume_dates(text: str) -> dict[str, str]:
 # The only box the agent ticks: the job's own "currently work here" box, never terms or consent.
 CURRENT_ROLE = re.compile(r"^\s*(i currently work here|i am currently working here|current(ly)? (role|job|position|employer)"
                           r"|this is my current (role|job|position))\s*[*✱]?\s*$", re.I)
+# A dropdown whose question couldn't be read: its label is only the button's own words, or nothing.
+UNREAD_QUESTION = re.compile(r"^\s*((select|choose)( one| an? option| an? answer)?(\.\.\.|…)?( required)?)?\s*[*✱]?\s*$", re.I)
 PROFILE_KEYS = ("name", "email", "phone", "linkedin", "github", "website", "country")
 CITY_ONLY = re.compile(r"^\s*(current )?city\s*[*✱]?\s*$", re.I)
 
@@ -328,6 +332,8 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
                         or (wd_end and wd_end.group(1).lower() == "end")):
             continue  # a current job has no end date: these boxes go away once its box is ticked
         reason = leave_reason(f)
+        if not reason and ftype in CHOICE_TYPES and UNREAD_QUESTION.match(label) and not _filled_already(f):
+            reason = "I couldn't read its question, so it isn't guessed; yours to answer"
         if reason:
             if ftype not in SKIP_TYPES:
                 st.reason = reason
@@ -803,6 +809,7 @@ SCAN_JS = r"""
   const vis = el => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
                       return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; };
   const clean = t => (t || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  const GENERIC = /^(select|choose)( one| an? option| an? answer)?(\.\.\.|…)?( required)?\s*[*✱]?$/i;
   const labelOf = el => {
     let t = '';
     if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l) t = l.innerText; }
@@ -810,6 +817,9 @@ SCAN_JS = r"""
               if (by) t = by.split(' ').map(i => (document.getElementById(i) || {}).innerText || '').join(' '); }
     if (!t) t = el.getAttribute('aria-label') || '';
     if (!t) { const l = el.closest('label'); if (l) t = l.innerText; }
+    // A dropdown button that names only itself ("Select One Required" on Workday) isn't the question:
+    // the question is in its fieldset's legend.
+    if (GENERIC.test(clean(t))) t = '';
     // Otherwise the nearest wrapper that holds a label (Lever puts the box in .application-field
     // and the question one level up, so the first wrapper isn't always the right one).
     const wraps = 'fieldset, [role=group], [role=radiogroup], .field, .application-question, .form-group, [data-automation-id^=formField], [class*=question], [class*=field]';

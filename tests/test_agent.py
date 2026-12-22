@@ -1129,3 +1129,55 @@ def test_browser_ticks_the_current_role_box():
             assert next(f for f in page.scan()["fields"] if "currently" in f["label"])["value"] == "on"
         finally:
             browser.close()
+
+
+def test_a_dropdown_whose_question_wasnt_read_is_never_guessed():
+    """Intel's page 4: ten dropdowns came through labelled only "Select One Required", and the model
+    picked Yes/No for questions it never saw. A dropdown with no readable question is left for you."""
+    fields = [{"ref": "a", "type": "combobox", "label": "Select One Required", "required": True, "options": ["Yes", "No"]},
+              {"ref": "b", "type": "combobox", "label": "", "options": ["Yes", "No"]},
+              {"ref": "c", "type": "select", "label": "Choose an option...", "options": ["Yes", "No"]},
+              {"ref": "d", "type": "combobox", "label": "Select One Required", "value": "No"}]
+    steps, ask = _plan(fields, values=VALUES)
+    assert not ask
+    by = {s.ref: s for s in steps}
+    assert {"a", "b", "c"} <= set(by) and all("couldn't read its question" in by[r].reason for r in "abc")
+    assert "d" not in by  # already answered: left as it is
+
+
+def test_scan_reads_a_workday_dropdowns_question_from_its_legend():
+    sync_api = pytest.importorskip("playwright.sync_api")
+    from openapply.agent import BrowserPage
+    html = """<fieldset><legend>1)* As of today's date, are you 18 years of age or older?*</legend>
+                <div data-automation-id="formField-x"><button aria-haspopup=listbox aria-label="Select One Required"
+                 aria-required=true>Select One</button></div></fieldset>
+              <label for=w>Where did you hear about us?</label>
+              <button id=w aria-haspopup=listbox aria-labelledby=wl>Select One</button><span id=wl>Source</span>"""
+    with sync_api.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch()
+        except Exception as e:
+            pytest.skip(f"no browser: {e}")
+        try:
+            pg = browser.new_page()
+            pg.set_content(html)
+            fields = BrowserPage(pg).scan()["fields"]
+            assert fields[0]["label"].startswith("1)* As of today's date, are you 18") and fields[0]["required"]
+            assert fields[1]["label"] == "Where did you hear about us?"  # a real label is kept
+        finally:
+            browser.close()
+
+
+def test_government_service_and_citizenship_questions_are_yours():
+    """Intel's page 4: the model answered DOD, government-employee and export-control questions."""
+    yn = ["Yes", "No"]
+    fields = [{"ref": "d", "type": "combobox", "options": yn, "label": "7)* Are you a current employee of the US "
+               "Department of Defense (DOD) or were you an employee of the US Department of Defense (DOD) in the past?*"},
+              {"ref": "g", "type": "combobox", "options": yn, "label": "8)* Are you a current Federal, State or Local "
+               "Government employee; including military (other than the DOD)?*"},
+              {"ref": "x", "type": "combobox", "options": yn, "label": "9)* Export Control: Are you a U.S. citizen or "
+               "national, lawful permanent resident, or have been approved for refugee or asylee status?*"},
+              {"ref": "i", "type": "combobox", "options": yn, "label": "5)* Do you own, control, or have an economic "
+               "interest in any intellectual property rights (patents, trademarks, or copyrights)?*"}]
+    steps, ask = _plan(fields, values=VALUES)
+    assert not ask and all("only you know" in s.reason for s in steps) and len(steps) == 4
