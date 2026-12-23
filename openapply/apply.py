@@ -56,7 +56,10 @@ LABEL_RULES: list[tuple[str, str]] = [
     (r"^\s*end date year|^\s*end year", "end_date_year"),
     (r"notice period|start date(?!\s*(month|year))|available to start|earliest .*start|when can you start", "notice_period"),
     (r"salary|compensation|\bctc\b|pay expectation|expected pay", "salary_expectation"),
-    (r"^(?!.*\baddress\b).*relocat", "willing_to_relocate"),  # not "the address... if you'd relocate"
+    (r"^(?!.*\baddress\b).*relocat", "willing_to_relocate"),
+    # Working from an office: filled only from your own facts.office_work, never guessed.
+    (r"\b(in-?person|on-?site|onsite|hybrid|return to (the )?office|in (the|our|an|one of our) offices?|"
+     r"from (the|our|an) office|days? (a|per) week (in|at|from))\b", "office_work"),  # not "the address... if you'd relocate"
     (r"hear about|how did you find|referr?al source|source of application", "how_did_you_hear"),
     (r"years of (relevant |professional )?experience|how many years", "years_experience"),
     (r"tell us about yourself|about you|introduce yourself|summary", "about_you"),

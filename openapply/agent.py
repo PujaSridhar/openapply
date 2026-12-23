@@ -362,6 +362,9 @@ def plan_known(fields: list[dict], values: dict[str, str], saved: dict[tuple, st
         if value is None:  # your custom_answers, by the question's own words (or how it starts)
             lk = label_key(label)
             value = by_label.get(lk) or next((v for k, v in by_label.items() if len(k) >= 20 and lk.startswith(k)), None)
+        if value is None and values.get("company_history") and HISTORY.search(label) \
+                and not re.search(r"relative|family|spouse|referr|friend", label, re.I):
+            value, key = values["company_history"], "company_history"  # facts.new_to_company
         if value and key == "phone_country_code" and ftype not in CHOICE_TYPES:
             st.reason = "a country code box: yours to pick"  # typing "India" into a plain box isn't safe
             steps.append(st)
@@ -1881,6 +1884,26 @@ class SignIn:
 
 
 TODAYS_FACTS = ("work_authorization", "needs_sponsorship")
+# "Have you ever worked for / interviewed with <company>?" Filled only when you set facts.new_to_company,
+# and never for a company on your resume or in facts.history_except: those stay yours.
+HISTORY = re.compile(r"\b(previously|ever|before|formerly|in the past)\b.{0,60}\b(employ|worked|work for|work at|"
+                     r"interview|contract|intern)|\b(employ|work|interview)\w*\b.{0,30}\b(here|with us|at \w+)\b"
+                     r".{0,20}\b(before|previously)\b|former employee", re.I)
+
+
+def history_answer(job, facts: dict, resume_text: str) -> str:
+    """Your answer to "have you worked or interviewed here before?" for this job's company, or "" (yours)."""
+    answer = str(facts.get("new_to_company") or "").strip()
+    if not answer or FILL in answer:
+        return ""
+    from .tracker import company_names
+    names = company_names(job.company, job.source, job.url)
+    except_ = [norm(str(c)) for c in facts.get("history_except") or [] if str(c).strip()]
+    hay = norm(resume_text or "")
+    for n in names:
+        if any(e and (e in n or n in e) for e in except_) or re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", hay):
+            return ""
+    return answer
 
 
 def todays_answers(answers: dict, job, cfg) -> dict:
@@ -1899,6 +1922,13 @@ def fill_job(browser: AgentBrowser, cfg, db, job, *, track: dict, resume, answer
     """Open one job's form in a new tab of the agent's browser and fill it."""
     model = AgentModel(cfg, db)
     answers = todays_answers(answers, job, cfg)
+    facts = cfg.profile.get("facts") or {}
+    office = str(facts.get("office_work") or "").strip()
+    if office and FILL not in office:
+        answers["office_work"] = office
+    history = history_answer(job, facts, getattr(resume, "text", ""))
+    if history:
+        answers["company_history"] = history
     if not model.available:
         log("! No model is set up, so only fields your settings answer will be filled: " + "; ".join(model.problems))
     values = values_for(cfg.profile, answers)

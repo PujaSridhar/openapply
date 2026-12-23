@@ -24,6 +24,10 @@ profile:
     salary_expectation: "[fill in]"
     willing_to_relocate: "[fill in]"
     how_did_you_hear: "Company careers page"
+    office_work: "[fill in]"           # your answer to "can you work in the office / on-site / hybrid?", e.g. "Yes"
+    new_to_company: "[fill in]"        # "No" = answer No to "have you worked or interviewed here before?" on
+                                       # every form, except companies on your resume or in history_except
+    history_except: []                 # companies where that honest answer is Yes, e.g. [Acme]
     custom_answers: {}                 # a question's words (or how it starts) -> your answer, e.g.
                                        # {"School": "Rutgers, the State University of New Jersey - New Brunswick",
                                        #  "Have you ever interviewed at": "No"}. Identity, consent and
