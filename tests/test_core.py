@@ -257,10 +257,13 @@ def test_pipeline_end_to_end(tmp_path, gh_jobs, resume):
     for j in jobs:
         db.save_score(j.uid, heuristic_score(j, resume, SEARCH, 1, now=NOW), resume.hash)
     db.set_status(gh_jobs[0].uid, "applied")
+    beta = [j for j in jobs if j.company == "Beta Co"][0]
+    db.set_status(beta.uid, "applied")
+    others = [j for j in jobs if j.uid not in (gh_jobs[0].uid, beta.uid)]
     stats = process_mails(db, read_local(FX / "emails"))
     assert db.status(gh_jobs[0].uid) == "oa"  # confirmation then assessment
-    beta = [j for j in jobs if j.company == "Beta Co"][0]
     assert db.status(beta.uid) == "rejected"
+    assert all(db.status(j.uid) == "new" for j in others)  # jobs you only found are never touched
     assert stats["imported"] >= 1  # Raana application found only in email
     again = process_mails(db, read_local(FX / "emails"))
     assert again["already_seen"] == stats["hiring"]

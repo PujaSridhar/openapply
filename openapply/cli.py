@@ -592,9 +592,21 @@ def cmd_track(args):
         mails = read_local(Path(args.source_path))
     else:
         mails = read_imap(cfg.tracker)
-    s = process_mails(db, mails, import_unknown=not args.no_import)
+    dry = getattr(args, "dry_run", False)
+    s = process_mails(db, mails, import_unknown=not args.no_import, dry_run=dry)
     print(f"Read {s['read']} emails: {s['hiring']} about hiring, {s['matched']} matched to applications "
-          f"({s['imported']} added from email), {s['unmatched']} not matched, {s['already_seen']} already seen.")
+          f"({s['imported']} added from email), {s['unsure']} unsure, {s['unmatched']} not matched, "
+          f"{s['already_seen']} already seen.")
+    if s["changes"]:
+        print("Would mark:" if dry else "Marked:")
+        for c in s["changes"]:
+            print(f"  {c['job'][:70]}: {c['kind']} (mail of {c['date']})" + ("  [new, from email]" if c["new"] else ""))
+    if s["unsure_mail"]:
+        print("Not marked, because I couldn't tell which application they're about (on the dashboard too):")
+        for u in s["unsure_mail"]:
+            print(f"  {u['date']}  {u['subject'][:70]}: {u['why']}")
+    if dry:
+        print("Nothing was changed. Run `openapply track` to mark them.")
 
 
 def cmd_report(args):
@@ -837,6 +849,7 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("track", help="read your inbox (read-only) and update statuses")
     s.add_argument("--from", dest="source_path", help="read .eml files / an .mbox instead of IMAP")
     s.add_argument("--no-import", action="store_true", help="don't add applications found only in email")
+    s.add_argument("--dry-run", action="store_true", help="show what it would mark, change nothing")
     s.set_defaults(fn=cmd_track)
     s = sub.add_parser("report", help="write the HTML dashboard")
     s.add_argument("--open", action="store_true")

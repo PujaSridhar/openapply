@@ -4,9 +4,13 @@
   with BODY.PEEK, so it never marks mail as read, moves, labels or deletes anything.
 - Classifies hiring mail: application received, online assessment, interview
   request, rejection, offer.
-- Matches each mail to an application by company; applications you made
-  elsewhere (another tool, LinkedIn, a referral) are added from their
-  confirmation mail, so your whole pipeline lives in one place.
+- Matches each mail to one of your applications by company and role, and only
+  to jobs you applied to or let the agent fill. When it can't tell which one (two
+  roles at the same company, a role it doesn't know), it marks nothing and lists
+  the mail for you on the dashboard.
+- Applications you made elsewhere (another tool, LinkedIn, a referral) are added
+  from their mail when you have no application at that company, so your whole
+  pipeline lives in one place.
 """
 
 from __future__ import annotations
@@ -103,10 +107,11 @@ SUBJECT_COMPANY = [
     re.compile(r"your (?P<c>[A-Z][\w&.\- ]{1,40}?) interview", re.I),
 ]
 ROLE_PATTERNS = [
-    re.compile(r"(?:for|position of|role of|the) (?:the )?(?P<r>[A-Z][\w/&,()+\- ]{3,70}?) (?:role|position|opening)", re.I),
+    re.compile(r"(?:for|position of|role of|the) (?:the )?(?P<r>[A-Z][\w/&,()+\- ]{3,70}?) (?:role|position|opening|job)\b", re.I),
     re.compile(r"application (?:for|to) (?:the )?(?P<r>[A-Z][\w/&,()+\- ]{3,70}?) (?:at|with) ", re.I),
+    re.compile(r"(?:applying|applied|application) (?:for|to) (?:the )?(?:role|position) of (?P<r>[A-Z][\w/&,()+\- ]{3,70}?)(?:[.!,\n]| at | with |$)", re.I),
+    re.compile(r"(?:role|position|job title)\s*:\s*(?P<r>[A-Z][\w/&,()+\- ]{3,70}?)(?:\n|$| at | -)", re.I),
 ]
-
 
 def guess_company(mail: Mail) -> str | None:
     for rx in SUBJECT_COMPANY:
@@ -136,29 +141,95 @@ def guess_role(mail: Mail) -> str | None:
     return None
 
 
-def match_application(db, mail: Mail, company: str | None) -> str | None:
-    """Find the application this mail is about."""
-    rows = db.conn.execute(
-        """SELECT a.uid, a.status, a.updated_at, j.company, j.title FROM applications a JOIN jobs j ON j.uid=a.uid
-           WHERE a.status NOT IN ('skipped')""").fetchall()
-    hay = norm(f"{mail.sender_name} {mail.sender_addr} {mail.subject} {mail.body[:2000]}")
+TITLE_STOP = {"the", "and", "of", "for", "a", "an", "to", "in", "at", "with", "on"}
+LEGAL = re.compile(r"\b(inc|llc|ltd|limited|corp|corporation|co|company|pvt|private|plc|gmbh|services|technologies|"
+                   r"technology|labs|group|holdings|com)\b")
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in norm(text).split() if w and w not in TITLE_STOP]
+
+
+def _core_title(title: str) -> str:
+    """"Data Scientist II, Risk and Compliance (RCS)" -> "Data Scientist II": what a mail usually repeats."""
+    return re.split(r"\s[-–|]\s|,|\(|/ ", title or "")[0]
+
+
+def _found(words: list[str], hay: str) -> float:
+    if not words:
+        return 0.0
+    return sum(1 for w in words if re.search(rf"(?<![a-z0-9]){re.escape(w)}(?![a-z0-9])", hay)) / len(words)
+
+
+def company_names(company: str, source: str = "", url: str = "") -> set[str]:
+    """Ways a mail may name the company: "Amazon.com Services LLC" -> amazon com services llc, amazon."""
+    names = set()
+    full = norm(company or "")
+    if len(full) >= 3:
+        names.add(full)
+    core = re.sub(r"\s+", " ", LEGAL.sub(" ", full)).strip()
+    if len(core) >= 3:
+        names.add(core)
+    if source == "sites" and url:  # company career sites list jobs under many legal names; the web address is one
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").split(".")
+        if len(host) >= 2 and len(host[-2]) >= 3:
+            names.add(host[-2])
+    return names
+
+
+def tracked_applications(db):
+    """Applications a hiring mail may be about: ones you sent, and ones the agent filled for you
+    (a confirmation mail for those means you pressed Submit). Jobs you only found are never touched."""
+    return db.conn.execute(
+        """SELECT a.uid, a.status, a.updated_at, j.company, j.title, j.source, j.url FROM applications a
+           JOIN jobs j ON j.uid=a.uid
+           WHERE a.status IN ('applied','oa','interview','offer','rejected')
+              OR (a.status NOT IN ('skipped','withdrawn')
+                  AND a.uid IN (SELECT uid FROM events WHERE kind='agent' AND uid IS NOT NULL))""").fetchall()
+
+
+def match_application(db, mail: Mail, company: str | None, explain: bool = False):
+    """The one application this mail is about, or None. With explain=True: (uid, why), where why is
+    "" (matched), "none" (no application at that company) or a sentence saying why it's unsure."""
+    hay = norm(f"{mail.sender_name} {mail.sender_addr} {mail.subject} {mail.body[:3000]}")
+    sender = norm(mail.sender_addr).replace(" ", "")
+    guessed = norm(company or "")
     cands = []
-    for r in rows:
-        c = norm(r["company"])
-        if len(c) < 3:  # too short to find safely in free text
-            continue
-        compact = c.replace(" ", "")
-        if (company and norm(company) == c) or re.search(rf"(?<![a-z0-9]){re.escape(c)}(?![a-z0-9])", hay) \
-                or (len(compact) > 3 and compact in norm(mail.sender_addr).replace(" ", "")):
+    for r in tracked_applications(db):
+        names = company_names(r["company"], r["source"], r["url"] or "")
+        if any(guessed == n or re.search(rf"(?<![a-z0-9]){re.escape(n)}(?![a-z0-9])", hay)
+               or (len(n.replace(" ", "")) > 3 and n.replace(" ", "") in sender) for n in names):
             cands.append(r)
+
+    def out(uid, why):
+        return (uid, why) if explain else uid
+
     if not cands:
-        return None
-    # Prefer applications you've actually sent, then the one whose title appears in the mail.
-    def rank(r):
-        title_hit = sum(1 for w in norm(r["title"]).split() if len(w) > 3 and w in hay)
-        sent = r["status"] in ("applied", "oa", "interview")
-        return (sent, title_hit, r["updated_at"] or "")
-    return max(cands, key=rank)["uid"]
+        return out(None, "none")
+    scored = []
+    for r in cands:
+        core_words = _words(_core_title(r["title"]))
+        extra = [w for w in _words(r["title"]) if w not in core_words]
+        # (how much of the title's main part the mail names, how much of the rest, whether there is a rest)
+        scored.append((_found(core_words, hay), _found(extra, hay), bool(extra), r))
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    best_core, best_extra, has_extra, best = scored[0]
+    rivals = [x for x in scored[1:] if x[0] >= best_core - 0.001]
+    # Two roles whose main part the mail names equally ("Data Scientist II" and "Data Scientist II, Selection")
+    # count as one only when the mail also names the rest of one of them.
+    told_apart = has_extra and best_extra >= 0.6 and all(x[1] < 0.3 for x in rivals)
+    if best_core >= 0.6 and (not rivals or told_apart):
+        return out(best["uid"], "")
+    role = guess_role(mail)
+    if len(cands) == 1:
+        # Your only application at this company; a mail that names no other role is about it.
+        if not role or _found(_words(_core_title(best["title"])), norm(role)) >= 0.5:
+            return out(best["uid"], "")
+        return out(None, f"it names the role \"{role[:60]}\", which isn't your {best['company']} application "
+                         f"({best['title'][:60]})")
+    company_name = best["company"]
+    return out(None, f"you have {len(cands)} applications at {company_name} and the mail doesn't say which role")
 
 
 # ---- reading mail ------------------------------------------------------------------
@@ -251,8 +322,14 @@ def read_local(path: Path) -> list[Mail]:
 KIND_TO_STATUS = {"applied": "applied", "oa": "oa", "interview": "interview", "rejected": "rejected", "offer": "offer"}
 
 
-def process_mails(db, mails: list[Mail], import_unknown: bool = True, log=print) -> dict:
-    stats = {"read": len(mails), "hiring": 0, "matched": 0, "imported": 0, "unmatched": 0, "already_seen": 0}
+LABEL = {"applied": "confirmed", "oa": "assessment", "interview": "interview", "rejected": "rejected", "offer": "offer"}
+
+
+def process_mails(db, mails: list[Mail], import_unknown: bool = True, log=print, dry_run: bool = False) -> dict:
+    """Read hiring mail and move applications forward. Never changes your inbox. With dry_run, only
+    says what it would mark."""
+    stats = {"read": len(mails), "hiring": 0, "matched": 0, "imported": 0, "unmatched": 0, "unsure": 0,
+             "already_seen": 0, "changes": [], "unsure_mail": []}
     for mail in sorted(mails, key=lambda m: m.date):
         if db.seen_message(mail.message_id):
             stats["already_seen"] += 1
@@ -262,23 +339,33 @@ def process_mails(db, mails: list[Mail], import_unknown: bool = True, log=print)
             continue
         stats["hiring"] += 1
         company = guess_company(mail)
-        uid = match_application(db, mail, company)
-        if not uid and import_unknown and kind in ("applied", "oa", "interview", "rejected", "offer") and company:
+        uid, why = match_application(db, mail, company, explain=True)
+        imported = False
+        if not uid and why == "none" and import_unknown and company:
             role = guess_role(mail) or "(role from email)"
             job = Job(source="email", source_id=hashlib.sha1(f"{norm(company)}|{norm(role)}".encode()).hexdigest()[:12],
                       company=company, title=role, url="", description="")
-            existing = db.get_job(job.uid)
-            if not existing:
+            if not dry_run and not db.get_job(job.uid):
                 db.upsert_jobs([job])
-                stats["imported"] += 1
+            stats["imported"] += 1
+            imported = True
             uid = job.uid
         if uid:
             stats["matched"] += 1
-            db.add_event(uid, kind, at=mail.date, subject=mail.subject, sender=mail.sender_addr,
-                         message_id=mail.message_id)
-            db.set_status(uid, KIND_TO_STATUS[kind], at=mail.date)
+            job = db.get_job(uid)
+            name = f"{job.company}: {job.title}" if job else f"{company}: {guess_role(mail) or '(from email)'}"
+            stats["changes"].append({"job": name, "kind": LABEL[kind], "date": mail.date[:10], "new": imported})
+            if not dry_run:
+                db.add_event(uid, kind, at=mail.date, subject=mail.subject, sender=mail.sender_addr,
+                             message_id=mail.message_id)
+                db.set_status(uid, KIND_TO_STATUS[kind], at=mail.date)
         else:
-            stats["unmatched"] += 1
-            db.add_event(None, kind, at=mail.date, subject=mail.subject, sender=mail.sender_addr,
-                         message_id=mail.message_id)
+            unsure = why not in ("none", "")
+            stats["unsure" if unsure else "unmatched"] += 1
+            if unsure:
+                stats["unsure_mail"].append({"subject": mail.subject, "kind": LABEL[kind], "date": mail.date[:10],
+                                             "why": why})
+            if not dry_run:
+                db.add_event(None, kind, at=mail.date, subject=mail.subject, sender=mail.sender_addr,
+                             message_id=mail.message_id, detail=f"unsure: {why}" if unsure else "")
     return stats

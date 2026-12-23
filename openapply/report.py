@@ -66,6 +66,14 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
         """SELECT e.*, j.company, j.title FROM events e LEFT JOIN jobs j ON j.uid=e.uid
            WHERE e.kind IN ('oa','interview','offer') AND e.at>=? ORDER BY e.at DESC""", (since,)).fetchall()
 
+    unsure = db.conn.execute(
+        """SELECT * FROM events WHERE uid IS NULL AND detail LIKE 'unsure:%' AND at>=? ORDER BY at DESC LIMIT 20""",
+        (since,)).fetchall()
+    mail_kinds = ("applied", "oa", "interview", "rejected", "offer")
+    last_mail = {}
+    for e in db.conn.execute(f"""SELECT uid, kind, at FROM events WHERE uid IS NOT NULL AND sender != ''
+                                 AND kind IN ({','.join('?' * len(mail_kinds))}) ORDER BY at""", mail_kinds):
+        last_mail[e["uid"]] = (e["kind"], e["at"])
     pipeline = Counter(r["status"] for r in db.conn.execute("SELECT status FROM applications").fetchall())
     apps = db.applications(["applied", "oa", "interview", "offer", "rejected"])
 
@@ -95,7 +103,8 @@ def gather(db, cfg, limit: int = 60, age_days: int | None = None) -> dict:
             "show_track": len(cfg.tracks()) > 1, "calls": db.calls_by_provider(), "agent": agent_status(cfg),
             "providers": [str(x).lower() for x in cfg.agent.get("providers") or []],
             "limits": {k.lower(): v for k, v in (cfg.agent.get("daily_limit") or {}).items()},
-            "queue": queue, "per_day": autopilot_settings(cfg)["per_day"]}
+            "queue": queue, "per_day": autopilot_settings(cfg)["per_day"], "unsure": unsure,
+            "last_mail": last_mail}
 
 
 AGENT_NOTICES = {
@@ -121,6 +130,10 @@ AGENT_NOTICES = {
                  "this page reloads by itself.",
 }
 
+
+MAIL_LABEL = {"applied": "Confirmed", "oa": "Assessment", "interview": "Interview", "rejected": "Rejected",
+              "offer": "Offer"}
+STATUS_LABEL = {"oa": "assessment"}
 
 QUEUE_NOTICES = ("filling", "filling_queued", "queue_empty", "skipped", "autopilot")
 
@@ -345,10 +358,23 @@ def render_html(data: dict, served: bool = False, token: str = "", notice: str =
 
     out.append("<h2>Applications</h2>")
     if data["apps"]:
-        out.append("<table><tr><th>Id</th><th>Company</th><th>Role</th><th>Status</th><th>Updated</th></tr>")
+        out.append("<table><tr><th>Id</th><th>Company</th><th>Role</th><th>Status</th><th>Last mail</th>"
+                   "<th>Updated</th></tr>")
         for a in data["apps"][:100]:
+            lm = (data.get("last_mail") or {}).get(a["uid"])
+            mail = f"{MAIL_LABEL.get(lm[0], lm[0])}, {lm[1][:10]}" if lm else ""
             out.append(f"<tr><td><code>{_e((a['dedupe_key'] or '')[:7])}</code></td><td>{_e(a['company'])}</td><td>{_e(a['title'])}</td>"
-                       f"<td><span class='tag {a['status']}'>{_e(a['status'])}</span></td><td>{_e((a['updated_at'] or '')[:10])}</td></tr>")
+                       f"<td><span class='tag {a['status']}'>{_e(STATUS_LABEL.get(a['status'], a['status']))}</span></td>"
+                       f"<td class='muted'>{_e(mail)}</td><td>{_e((a['updated_at'] or '')[:10])}</td></tr>")
+        out.append("</table>")
+    if data.get("unsure"):
+        out.append("<h3 style='font-size:15px;margin:18px 0 6px'>Hiring mail I couldn't place</h3>"
+                   "<p class='muted' style='margin:0 0 6px;font-size:13px'>Nothing was marked for these. If one is "
+                   "yours, set its status with <code>openapply mark &lt;id&gt; &lt;status&gt;</code>.</p>"
+                   "<table><tr><th>When</th><th>What</th><th>Email subject</th><th>Why</th></tr>")
+        for e in data["unsure"]:
+            out.append(f"<tr><td>{_e(e['at'][:10])}</td><td>{_e(MAIL_LABEL.get(e['kind'], e['kind']))}</td>"
+                       f"<td>{_e(e['subject'])}</td><td class='muted'>{_e((e['detail'] or '')[len('unsure: '):])}</td></tr>")
         out.append("</table>")
     else:
         out.append("<p class='muted'>None yet.</p>")
