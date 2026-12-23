@@ -90,57 +90,123 @@ def classify(mail: Mail) -> str | None:
 
 # ---- company detection ------------------------------------------------------------------
 
-ATS_DOMAINS = ("greenhouse.io", "lever.co", "ashbyhq.com", "myworkday.com", "myworkdayjobs.com", "workday.com",
-               "smartrecruiters.com", "workablemail.com", "workable.com", "icims.com", "jobvite.com",
-               "successfactors", "taleo.net", "bamboohr.com", "recruitee.com", "breezy.hr", "gmail.com",
-               "googlemail.com", "outlook.com", "hotmail.com", "yahoo.com", "linkedin.com", "indeed.com",
-               "wellfound.com", "tsenta.com", "hackerrank.com", "codesignal.com", "calendly.com", "goodtime.io",
-               "notifications", "mail.", "email.")
-NAME_NOISE = re.compile(r"\b(recruiting|recruitment|careers?|talent( acquisition)?|hiring( team)?|jobs?|team|hr|"
-                        r"people|no-?reply|notifications?|via greenhouse|via lever|via ashby|at|the)\b", re.I)
+# Services that send hiring mail for many employers (applicant tracking systems, mail senders, job
+# boards). Their names are never taken as the employer: that's how many Workday employers would
+# collapse into one "Workday" application.
+PLATFORMS = (
+    "greenhouse", "lever", "ashbyhq", "ashby", "myworkday", "myworkdayjobs", "myworkdaysite", "workday",
+    "smartrecruiters", "workablemail", "workable", "icims", "jobvite", "successfactors", "sapsf", "taleo",
+    "oraclecloud", "bamboohr", "recruitee", "breezy", "jazzhr", "applytojob", "hirebridge", "ultipro",
+    "ukg", "paylocity", "paycom", "adp", "dayforce", "ceridian", "brassring", "kenexa", "avature",
+    "eightfold", "phenom", "cornerstoneondemand", "csod", "teamtailor", "personio", "rippling", "gusto",
+    "zohorecruit", "freshteam", "manatal", "pinpointhq", "comeet", "gem", "hire", "applicantemails",
+    "applicantstack", "applicantpro", "ccsend", "constantcontact", "sendgrid", "mailchimp", "mailgun",
+    "sparkpost", "amazonses", "hubspot", "mandrill", "linkedin", "indeed", "glassdoor", "ziprecruiter",
+    "wellfound", "dice", "monster", "naukri", "instahyre", "hirist", "cutshort", "tsenta", "simplify",
+    "hackerrank", "codesignal", "codility", "hackerearth", "testgorilla", "mettl", "karat", "calendly",
+    "goodtime", "gmail", "googlemail", "outlook", "hotmail", "yahoo", "icloud", "protonmail",
+)
+NOT_A_COMPANY = re.compile(
+    r"^(no[ -]?reply|do[ -]?not[ -]?reply|donotreply|noreply|notifications?|mailer|mailer daemon|portal|inbox|"
+    r"candidate|candidates|applicant|applicants|applicantemails|recruiting|recruitment|recruiter|careers?|jobs?|"
+    r"talent|talent acquisition|hiring|hiring team|hr|human resources|people|people team|team|support|info|"
+    r"admin|system|automated|updates?|alerts?|your|our|us|the|this role|this position|you|me)$|"
+    r"(recruitee|workday|greenhouse|lever|ashby|icims|smartrecruiters|applicant ?emails?|-inbox)\b", re.I)
+
+
+def is_platform(name: str) -> bool:
+    n = norm(name or "")
+    if not n or len(n) < 2 or NOT_A_COMPANY.search(n) or NOT_A_COMPANY.search(name or ""):
+        return True
+    squashed = n.replace(" ", "")
+    return any(squashed == p or squashed.startswith(p) and len(squashed) - len(p) <= 6 for p in PLATFORMS)
+
+
+_C = r"(?P<c>[A-Z0-9][\w&.'\- ]{0,40}?)"  # a company name: starts with a capital or digit
+_END = r"(?=\s*(?:[!.,|:\-–—]|$|\bfor\b|\bis\b|\bhas\b|\bwas\b|\babout\b|\band\b))"
 SUBJECT_COMPANY = [
-    re.compile(r"application to (?P<c>[^,:|!\n]+?) (?:was |has been )?successfully submitted", re.I),
-    re.compile(r"(?:thank you|thanks) for (?:applying|your application|your interest) (?:to|at|with|in) (?P<c>[A-Z][\w&.\- ]{1,40}?)(?:[!.,|:\-]|$| for| -)", re.I),
-    re.compile(r"your application (?:to|at|with) (?P<c>[A-Z][\w&.\- ]{1,40}?)(?:[!.,|:\-]|$| for)", re.I),
-    re.compile(r"^(?P<c>[A-Z][\w&.\- ]{1,40}?)\s*[|:\-–]\s*(?:application|your application|thank)", re.I),
-    re.compile(r"(?:interview|assessment) (?:with|at|from) (?P<c>[A-Z][\w&.\- ]{1,40}?)(?:[!.,|:\-]|$| is| for)", re.I),
-    re.compile(r"your (?P<c>[A-Z][\w&.\- ]{1,40}?) interview", re.I),
+    re.compile(rf"(?i:application to) {_C} (?i:(?:was |has been )?successfully submitted)"),
+    re.compile(rf"(?i:(?:thank you|thanks) for (?:applying|your application|your interest)(?: in [^|]*?)? (?:to|at|with|in)) {_C}{_END}"),
+    re.compile(rf"(?i:your (?:job )?application (?:to|at|with)) {_C}{_END}"),
+    re.compile(rf"(?i:application (?:to|at|with)) {_C}{_END}"),
+    re.compile(rf"(?i:update from) {_C} (?i:about)"),
+    re.compile(rf"(?i:(?:interview|assessment) (?:with|at|from)) {_C}{_END}"),
+    re.compile(rf"(?i:your) {_C} (?i:interview)"),
+    re.compile(rf"(?i:interest in) [^|]{{3,80}}? (?i:at) {_C}{_END}"),
+    re.compile(rf"(?i:application for) [^|]{{3,80}}? (?i:at) {_C}{_END}"),
+    re.compile(rf"(?i:reference number)\s*[-–:]\s*{_C}{_END}"),
+    re.compile(rf"^{_C}\s*[|:\-–]\s*(?i:application|your application|thank)"),
 ]
+BODY_COMPANY = [
+    re.compile(rf"(?i:thank you for (?:applying|your application|your interest)(?: (?:in|for) [^.\n]{{3,80}}?)? (?:to|at|with|in)) {_C}{_END}"),
+    re.compile(rf"(?i:your (?:interest in|application (?:to|with|at))) {_C}{_END}"),
+    re.compile(rf"(?i:on behalf of) {_C}{_END}"),
+    re.compile(rf"(?i:(?:position|role|opening|job) (?:at|with)) {_C}{_END}"),
+]
+NAME_NOISE = re.compile(r"\b(recruiting|recruitment|careers?|talent( acquisition)?|hiring( team)?|jobs?|team|hr|"
+                        r"people|no-?reply|notifications?|via greenhouse|via lever|via ashby|via workday|at|the)\b", re.I)
+ROLE_WORD = re.compile(r"\b(engineer|engineering|scientist|analyst|developer|manager|intern|internship|designer|"
+                       r"specialist|associate|consultant|architect|researcher|lead|administrator|programmer|"
+                       r"technician|sre|devops|mlops|director|officer|coordinator|representative|fellow|"
+                       r"apprentice|trainee|graduate|scientist|head|staff|principal|member of technical staff)\b", re.I)
+_R = r"(?P<r>[A-Z][\w/&,()+.'\- ]{2,80}?)"
 ROLE_PATTERNS = [
-    re.compile(r"(?:for|position of|role of|the) (?:the )?(?P<r>[A-Z][\w/&,()+\- ]{3,70}?) (?:role|position|opening|job)\b", re.I),
-    re.compile(r"application (?:for|to) (?:the )?(?P<r>[A-Z][\w/&,()+\- ]{3,70}?) (?:at|with) ", re.I),
-    re.compile(r"(?:applying|applied|application) (?:for|to) (?:the )?(?:role|position) of (?P<r>[A-Z][\w/&,()+\- ]{3,70}?)(?:[.!,\n]| at | with |$)", re.I),
-    re.compile(r"(?:role|position|job title)\s*:\s*(?P<r>[A-Z][\w/&,()+\- ]{3,70}?)(?:\n|$| at | -)", re.I),
+    re.compile(rf"(?i:(?:for|to) the (?:role|position) of) {_R}(?=[.!,\n]| at | with |$)"),
+    re.compile(rf"(?i:(?:for|to|in|about) the) {_R} (?i:role|position|opening|job)\b"),
+    re.compile(rf"(?i:(?:role|position|job title)\s*:)\s*{_R}(?=\n|$| at | -)"),
+    re.compile(rf"(?i:application for) {_R} (?i:at) "),
+    re.compile(rf"(?i:interest in) {_R} (?i:at) "),
+    re.compile(rf"^{_R}\s*\|\s*(?i:your application)"),
 ]
 
+
+def _clean_company(c: str) -> str | None:
+    c = re.sub(r"\s+", " ", c or "").strip(" .-|:")
+    if not c or is_platform(c) or ROLE_WORD.search(c) and len(c.split()) > 2:
+        return None
+    return c
+
+
 def guess_company(mail: Mail) -> str | None:
+    """The employer, from the subject, then the body, then the sender. Never a sending service
+    (Workday, Greenhouse, a mail service) or a no-reply address: those send for many employers."""
+    subject = re.sub(r"\s+", " ", mail.subject or "")
     for rx in SUBJECT_COMPANY:
-        m = rx.search(mail.subject or "")
-        if m:
-            c = m.group("c").strip(" .-")
-            if c and norm(c) not in ("your", "our", "us", "the", "this role"):
-                return c
+        m = rx.search(subject)
+        if m and _clean_company(m.group("c")):
+            return _clean_company(m.group("c"))
+    body = re.sub(r"[ \t]+", " ", mail.body[:3000] or "")
+    for rx in BODY_COMPANY:
+        m = rx.search(body)
+        if m and _clean_company(m.group("c")):
+            return _clean_company(m.group("c"))
     domain = (mail.sender_addr.split("@")[-1] if "@" in mail.sender_addr else "").lower()
-    if domain and not any(a in domain for a in ATS_DOMAINS):
-        core = domain.split(".")
-        core = core[-2] if len(core) >= 2 else core[0]
-        if core and len(core) > 1:
-            return core.capitalize()
-    name = NAME_NOISE.sub(" ", mail.sender_name or "")
-    name = re.sub(r"\s+", " ", name).strip(" -|@")
-    if name and len(name) > 1 and not re.search(r"@", name):
-        return name
+    parts = [p for p in domain.split(".") if p]
+    core = parts[-2] if len(parts) >= 2 else (parts[0] if parts else "")
+    if core and len(core) > 1 and not any(is_platform(p) for p in parts[:-1]) and not is_platform(core) \
+            and not any(w in domain for w in ("mail.", "email.", "e.", "notifications.", "bounce")):
+        return core.capitalize()
+    name = re.sub(r"\s+", " ", NAME_NOISE.sub(" ", mail.sender_name or "")).strip(" -|@")
+    if name and not re.search(r"@", name):
+        return _clean_company(name)
     return None
 
 
 def guess_role(mail: Mail) -> str | None:
-    for rx in ROLE_PATTERNS:
-        m = rx.search(f"{mail.subject}\n{mail.body[:1500]}")
-        if m:
-            return m.group("r").strip()
+    """A role only from clear wording that names a job ("for the Data Engineer role"); else None."""
+    subject = re.sub(r"\s+", " ", mail.subject or "")
+    for text in (subject, mail.body[:2000] or ""):
+        for rx in ROLE_PATTERNS:
+            m = rx.search(text)
+            if m:
+                role = m.group("r").strip(" .-,")
+                if ROLE_WORD.search(role) and not re.match(r"(?i)(applying|thank|your|our|this|the|a|an)\b", role):
+                    return role
     return None
 
 
+ROLE_UNKNOWN = "(role not named in the mail)"
+PLACEHOLDER_TITLES = (ROLE_UNKNOWN, "(role from email)", "(from email)")
 TITLE_STOP = {"the", "and", "of", "for", "a", "an", "to", "in", "at", "with", "on"}
 LEGAL = re.compile(r"\b(inc|llc|ltd|limited|corp|corporation|co|company|pvt|private|plc|gmbh|services|technologies|"
                    r"technology|labs|group|holdings|com)\b")
@@ -222,6 +288,8 @@ def match_application(db, mail: Mail, company: str | None, explain: bool = False
     if best_core >= 0.6 and (not rivals or told_apart):
         return out(best["uid"], "")
     role = guess_role(mail)
+    if len(cands) == 1 and best["source"] == "email" and best["title"] in PLACEHOLDER_TITLES:
+        return out(best["uid"], "")  # added from an earlier mail that didn't name the role: same company, same one
     if len(cands) == 1:
         # Your only application at this company; a mail that names no other role is about it.
         if not role or _found(_words(_core_title(best["title"])), norm(role)) >= 0.5:
@@ -266,7 +334,7 @@ def parse_message(raw: bytes | email.message.Message) -> Mail:
         date = parsedate_to_datetime(msg.get("Date")).astimezone(timezone.utc).isoformat()
     except Exception:
         date = datetime.now(timezone.utc).isoformat()
-    subject = _decode(msg.get("Subject"))
+    subject = re.sub(r"\s+", " ", _decode(msg.get("Subject"))).strip()  # a folded header can keep its line break
     mid = (msg.get("Message-ID") or "").strip() or hashlib.sha1(f"{addr}{date}{subject}".encode()).hexdigest()
     return Mail(message_id=mid, date=date, sender_name=name, sender_addr=addr.lower(), subject=subject, body=_body(msg))
 
@@ -341,8 +409,8 @@ def process_mails(db, mails: list[Mail], import_unknown: bool = True, log=print,
         company = guess_company(mail)
         uid, why = match_application(db, mail, company, explain=True)
         imported = False
-        if not uid and why == "none" and import_unknown and company:
-            role = guess_role(mail) or "(role from email)"
+        if not uid and why == "none" and import_unknown and company and not is_platform(company):
+            role = guess_role(mail) or ROLE_UNKNOWN
             job = Job(source="email", source_id=hashlib.sha1(f"{norm(company)}|{norm(role)}".encode()).hexdigest()[:12],
                       company=company, title=role, url="", description="")
             if not dry_run and not db.get_job(job.uid):
@@ -353,6 +421,11 @@ def process_mails(db, mails: list[Mail], import_unknown: bool = True, log=print,
         if uid:
             stats["matched"] += 1
             job = db.get_job(uid)
+            role = guess_role(mail)
+            if job and job.source == "email" and job.title in PLACEHOLDER_TITLES and role and not dry_run:
+                db.conn.execute("UPDATE jobs SET title=? WHERE uid=?", (role, uid))  # a later mail named it
+                db.conn.commit()
+                job = db.get_job(uid)
             name = f"{job.company}: {job.title}" if job else f"{company}: {guess_role(mail) or '(from email)'}"
             stats["changes"].append({"job": name, "kind": LABEL[kind], "date": mail.date[:10], "new": imported})
             if not dry_run:
@@ -369,3 +442,45 @@ def process_mails(db, mails: list[Mail], import_unknown: bool = True, log=print,
                 db.add_event(None, kind, at=mail.date, subject=mail.subject, sender=mail.sender_addr,
                              message_id=mail.message_id, detail=f"unsure: {why}" if unsure else "")
     return stats
+
+
+# ---- starting the inbox over --------------------------------------------------------------------
+
+MAIL_KINDS = ("applied", "oa", "interview", "rejected", "offer")
+
+
+def start_over(db, apply: bool = False) -> dict:
+    """Undo what earlier inbox runs did, so the next `openapply track` reads the same mail again with
+    today's matching. Removes applications that were added from mail, sets jobs whose status came only
+    from mail back to not applied, and forgets which mails were read. Jobs you applied to with the agent
+    or marked yourself keep their status. With apply=False it only reports."""
+    marks = ",".join("?" * len(MAIL_KINDS))
+    added = db.conn.execute("""SELECT j.uid, j.company, j.title, a.status FROM jobs j
+                               LEFT JOIN applications a ON a.uid=j.uid WHERE j.source='email'
+                               ORDER BY j.company""").fetchall()
+    reset = []
+    rows = db.conn.execute(f"""SELECT DISTINCT e.uid, j.company, j.title, a.status FROM events e
+                               JOIN jobs j ON j.uid=e.uid JOIN applications a ON a.uid=e.uid
+                               WHERE j.source!='email' AND e.sender!='' AND e.kind IN ({marks})""",
+                           MAIL_KINDS).fetchall()
+    for r in rows:
+        ev = db.conn.execute("SELECT kind, at, sender FROM events WHERE uid=?", (r["uid"],)).fetchall()
+        if any(e["kind"] == "agent" for e in ev):
+            continue  # the agent filled it: its status is your Submit, not only a mail's say-so
+        mail_times = {e["at"] for e in ev if e["kind"] in MAIL_KINDS and e["sender"]}
+        status_times = [e["at"] for e in ev if e["kind"].startswith("status:")]
+        if status_times and all(t in mail_times for t in status_times) and r["status"] != "new":
+            reset.append(r)
+    mails = db.conn.execute(f"SELECT COUNT(*) AS n FROM events WHERE sender!='' AND kind IN ({marks})",
+                            MAIL_KINDS).fetchone()["n"]
+    if apply:
+        uids = [r["uid"] for r in added]
+        for u in uids:
+            for table in ("events", "queue", "scores", "applications", "jobs"):
+                db.conn.execute(f"DELETE FROM {table} WHERE uid=?", (u,))
+        for r in reset:
+            db.conn.execute("UPDATE applications SET status='new', applied_at=NULL WHERE uid=?", (r["uid"],))
+            db.conn.execute("DELETE FROM events WHERE uid=? AND kind LIKE 'status:%'", (r["uid"],))
+        db.conn.execute(f"DELETE FROM events WHERE sender!='' AND kind IN ({marks})", MAIL_KINDS)
+        db.conn.commit()
+    return {"added": [dict(r) for r in added], "reset": [dict(r) for r in reset], "mails": mails}

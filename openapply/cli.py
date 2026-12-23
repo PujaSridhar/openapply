@@ -468,7 +468,7 @@ def cmd_creds(args, kr=None, ask=input, secret=None):
 def cmd_mark(args):
     cfg, db = _ctx(args)
     uid = _resolve(db, args.id)
-    db.set_status(uid, args.status, note=args.note or "", force=True)
+    db.set_status(uid, args.status, note=args.note or "set by hand", force=True)
     job = db.get_job(uid)
     print(f"{job.company} / {job.title}: {args.status}")
 
@@ -588,6 +588,8 @@ def cmd_check_sources(args):
 def cmd_track(args):
     from .tracker import process_mails, read_imap, read_local
     cfg, db = _ctx(args)
+    if getattr(args, "start_over", False):
+        return _track_start_over(cfg, db, args.yes)
     if args.source_path:
         mails = read_local(Path(args.source_path))
     else:
@@ -605,8 +607,43 @@ def cmd_track(args):
         print("Not marked, because I couldn't tell which application they're about (on the dashboard too):")
         for u in s["unsure_mail"]:
             print(f"  {u['date']}  {u['subject'][:70]}: {u['why']}")
+    from .tracker import is_platform
+    junk = [r for r in db.conn.execute("SELECT company FROM jobs WHERE source='email'") if is_platform(r["company"])]
+    if junk:
+        print(f"Earlier inbox runs added {len(junk)} application(s) under a sending service's name (like "
+              f"{junk[0]['company']}). To undo earlier runs first, run: openapply track --start-over")
     if dry:
         print("Nothing was changed. Run `openapply track` to mark them.")
+
+
+def _track_start_over(cfg, db, yes: bool):
+    import shutil as _sh
+    from datetime import datetime
+    from .tracker import start_over
+    r = start_over(db, apply=False)
+    if not (r["added"] or r["reset"] or r["mails"]):
+        print("Nothing to start over: no mail has been read into OpenApply yet.")
+        return
+    print(f"{'Removing' if yes else 'Would remove'} {len(r['added'])} application(s) that earlier inbox runs "
+          "added from mail:")
+    for a in r["added"]:
+        print(f"  {a['company'][:30]}: {a['title'][:50]} ({a['status']})")
+    if r["reset"]:
+        print(f"{'Setting' if yes else 'Would set'} {len(r['reset'])} job(s) back to not applied, because only a "
+              "mail said otherwise (jobs you applied to with the agent or marked yourself keep theirs):")
+        for a in r["reset"]:
+            print(f"  {a['company'][:30]}: {a['title'][:50]} (was {a['status']})")
+    print(f"{'Forgetting' if yes else 'Would forget'} {r['mails']} mail(s) already read, so the next "
+          "`openapply track` reads them again with the new matching.")
+    if not yes:
+        print("Nothing was changed. To do it: openapply track --start-over --yes "
+              "(a copy of your database is saved first)")
+        return
+    db.conn.commit()
+    backup = cfg.db_path.with_name(f"openapply-{datetime.now().strftime('%Y%m%d-%H%M%S')}.db.bak")
+    _sh.copyfile(cfg.db_path, backup)
+    start_over(db, apply=True)
+    print(f"Done. Your old database is saved as {backup.name}. Next: openapply track --dry-run")
 
 
 def cmd_report(args):
@@ -850,6 +887,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--from", dest="source_path", help="read .eml files / an .mbox instead of IMAP")
     s.add_argument("--no-import", action="store_true", help="don't add applications found only in email")
     s.add_argument("--dry-run", action="store_true", help="show what it would mark, change nothing")
+    s.add_argument("--start-over", action="store_true",
+                   help="undo earlier inbox runs (shows what it would do; add --yes to do it)")
+    s.add_argument("--yes", action="store_true", help="with --start-over: do it")
     s.set_defaults(fn=cmd_track)
     s = sub.add_parser("report", help="write the HTML dashboard")
     s.add_argument("--open", action="store_true")
